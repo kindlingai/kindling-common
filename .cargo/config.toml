@@ -1,0 +1,3 @@
+# Tests have no engine to ask. scripts/tessera-cli-json.sh fills this file.
+[env]
+KINDLING_TESSERA_CLI_JSON = { value = "target/tessera-cli.json", relative = true }

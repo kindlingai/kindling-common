@@ -1,0 +1,21 @@
+[package]
+name = "kindling-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Shared protocol types, recipes, metrics, engine surface and host probing for Kindling"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "kindling-donate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Process-agnostic idle-GPU donation gate for Kindling"
+publish = false
+
+[dependencies]
+kindling-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+tokio.workspace = true
