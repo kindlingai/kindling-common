@@ -138,7 +138,7 @@ fn weights_revision_magnets() {
 }
 
 #[test]
-fn parse_magnet_hashes_and_engine_at_least() {
+fn magnet_and_engine_gate() {
     let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let v1 = "0123456789abcdef0123456789abcdef01234567";
     let h = parse_magnet_hashes(&format!("magnet:?xt=urn:btmh:1220{v2}&xt=urn:btih:{v1}")).unwrap();

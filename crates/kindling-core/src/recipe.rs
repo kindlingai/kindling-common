@@ -1021,10 +1021,7 @@ fn cmp_semver(a: &Semver, b: &Semver) -> std::cmp::Ordering {
     }
 }
 
-/// Checks whether `installed` engine version satisfies a `min_tesserax` gate (`>=X.Y.Z` or bare `X.Y.Z`).
-///
-/// Accepts optional leading `v` on versions and SemVer 2.0 prerelease/build tags.
-/// Returns `false` if `installed` or `min_spec` is malformed or uses an unsupported comparator.
+/// Checks whether `installed` satisfies a SemVer `min_spec` gate.
 pub fn engine_at_least(installed: &str, min_spec: &str) -> bool {
     let spec = min_spec.trim();
     if spec.is_empty() {

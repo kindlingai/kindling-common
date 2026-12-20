@@ -26,7 +26,7 @@ fn parse_host_fallback() {
 }
 
 #[test]
-fn parse_machine_class_and_ram_step() {
+fn parse_machine_class() {
     let json = r#"{"os":"linux","arch":"aarch64","device":"NVIDIA GB10","backend":"cuda","device_arch":"sm_121","shares_host_memory":true,"device_memory_gb":128,"device_free_gb":120,"host_memory_gb":128,"host_available_gb":120,"class":"cuda.sm_121.128g.1x","ram_step":128}"#;
     let probe = parse_machine_json(json, "spark-0".into()).unwrap();
     assert_eq!(
