@@ -538,10 +538,8 @@ fn validate_about(val: &toml::Value, ctx: &str) -> Result<(), RecipeError> {
 #[derive(Default)]
 struct BaseWeightsContext {
     hf: Option<(String, String)>,
-    magnet: Option<String>,
     revision: Option<String>,
     extra: BTreeMap<String, (String, String)>,
-    extra_magnets: BTreeMap<String, String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -606,7 +604,6 @@ fn validate_weights_table(
         )));
     }
 
-    let local_magnet_uri = local_magnet.as_ref().map(|(m, _)| m.clone());
     if let Some((magnet, hashes)) = local_magnet {
         let effective_hf = local_hf
             .as_ref()
@@ -636,17 +633,6 @@ fn validate_weights_table(
                 });
             }
         }
-    } else if let (Some(rev), Some(base_ctx)) = (&local_revision, base)
-        && local_hf.is_none()
-        && base_ctx.hf.is_none()
-        && let Some(base_magnet) = &base_ctx.magnet
-    {
-        pinned_magnets.insert(PinnedMagnet {
-            repo: None,
-            name: recipe_name.map(str::to_string),
-            revision: rev.clone(),
-            magnet: base_magnet.clone(),
-        });
     }
 
     let mut local_extra: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -674,7 +660,6 @@ fn validate_weights_table(
         }
     }
 
-    let mut local_extra_magnets: BTreeMap<String, String> = BTreeMap::new();
     if let Some(extra_magnets_val) = weights.get("extra_magnets") {
         let extra_magnets = extra_magnets_val
             .as_table()
@@ -691,8 +676,6 @@ fn validate_weights_table(
             let hashes = parse_magnet_hashes(magnet).map_err(|err| {
                 RecipeError::new(format!("invalid `{ctx}.extra_magnets.{k}`: {err}"))
             })?;
-            let trimmed = magnet.trim().to_string();
-            local_extra_magnets.insert(k.clone(), trimmed.clone());
             let paired_hf = local_extra
                 .get(k)
                 .or_else(|| base.and_then(|b| b.extra.get(k)));
@@ -702,7 +685,7 @@ fn validate_weights_table(
                         repo: Some(repo.clone()),
                         name: None,
                         revision: rev.clone(),
-                        magnet: trimmed,
+                        magnet: magnet.trim().to_string(),
                     });
                 }
                 None => {
@@ -723,30 +706,10 @@ fn validate_weights_table(
                         repo: None,
                         name: Some(extra_name),
                         revision,
-                        magnet: trimmed,
+                        magnet: magnet.trim().to_string(),
                     });
                 }
             }
-        }
-    }
-    if let (Some(rev), Some(base_ctx)) = (&local_revision, base) {
-        for (k, base_mag) in &base_ctx.extra_magnets {
-            if local_extra_magnets.contains_key(k)
-                || local_extra.contains_key(k)
-                || base_ctx.extra.contains_key(k)
-            {
-                continue;
-            }
-            let extra_name = match recipe_name {
-                Some(base_name) => format!("{base_name}-{k}"),
-                None => k.clone(),
-            };
-            pinned_magnets.insert(PinnedMagnet {
-                repo: None,
-                name: Some(extra_name),
-                revision: rev.clone(),
-                magnet: base_mag.clone(),
-            });
         }
     }
 
@@ -773,10 +736,8 @@ fn validate_weights_table(
 
     Ok(BaseWeightsContext {
         hf: local_hf,
-        magnet: local_magnet_uri,
         revision: local_revision,
         extra: local_extra,
-        extra_magnets: local_extra_magnets,
     })
 }
 
@@ -921,10 +882,7 @@ pub fn resolve_weights<'a>(recipe: &'a toml::Table, profile: Option<&str>) -> Re
         .and_then(|w| w.get("revision")?.as_str())
         .filter(|s| !s.is_empty());
     let over_revision = over.and_then(|w| w.get("revision")?.as_str());
-    let revision = match over_revision {
-        Some(r) => (!r.is_empty()).then_some(r),
-        None => base_revision,
-    };
+    let revision = over_revision.or(base_revision).filter(|s| !s.is_empty());
     let table_of = |w: Option<&'a toml::Value>, key: &str| {
         w.and_then(|w| w.get(key)?.as_table()).into_iter().flatten()
     };

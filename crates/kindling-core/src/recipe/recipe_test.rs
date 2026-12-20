@@ -120,6 +120,7 @@ fn weights_revision_magnets() {
     assert_eq!(over.extra_magnets.get("tts"), Some(&m_tts2.as_str()));
     assert_eq!(over.extra_magnets.get("draft"), Some(&m_draft.as_str()));
 
+    // Raw-TOML clearing behavior (rejected by validate_recipe, handled defensively here).
     let cleared = resolve_weights(&table, Some("clear"));
     assert_eq!(cleared.revision, None);
     assert_eq!(cleared.extra_magnets.get("asr"), Some(&m_asr.as_str()));
@@ -134,40 +135,4 @@ fn weights_revision_magnets() {
     let both = resolve_weights(&table, Some("swap_both"));
     assert_eq!(both.extra.get("tts"), Some(&EXTRA_B2));
     assert_eq!(both.extra_magnets.get("tts"), Some(&m_tts2.as_str()));
-}
-
-#[test]
-fn profile_p2p_revision() {
-    let m1 = magnet('1');
-    let m_draft = magnet('2');
-    let recipe = format!(
-        "name = \"p2p\"\n\
-         [weights]\n\
-         magnet = \"{m1}\"\n\
-         revision = \"v1\"\n\
-         [weights.extra_magnets]\n\
-         draft = \"{m_draft}\"\n\
-         [profile.cuda.weights]\n\
-         revision = \"v2\"\n"
-    );
-    let parsed = validate_recipe(&recipe).expect("p2p recipe with profile revision");
-    assert!(parsed.has_p2p_only_weights());
-    assert!(parsed.pinned_magnets.contains(&PinnedMagnet {
-        repo: None,
-        name: Some("p2p".into()),
-        revision: "v1".into(),
-        magnet: m1.clone(),
-    }));
-    assert!(parsed.pinned_magnets.contains(&PinnedMagnet {
-        repo: None,
-        name: Some("p2p".into()),
-        revision: "v2".into(),
-        magnet: m1,
-    }));
-    assert!(parsed.pinned_magnets.contains(&PinnedMagnet {
-        repo: None,
-        name: Some("p2p-draft".into()),
-        revision: "v2".into(),
-        magnet: m_draft,
-    }));
 }
