@@ -153,6 +153,11 @@ fn validate_serve_table(
                 let s = v.as_str().ok_or_else(|| {
                     RecipeError::new(format!("`{ctx}.served_model_name` must be a string"))
                 })?;
+                if !is_valid_model_name(s) {
+                    return Err(RecipeError::new(format!(
+                        "`{ctx}.served_model_name` must match `^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$`"
+                    )));
+                }
                 served_model_name = Some(s.to_string());
             }
             "classes" => match v {

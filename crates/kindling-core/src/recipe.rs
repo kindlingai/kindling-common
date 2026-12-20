@@ -853,7 +853,9 @@ pub fn effective_model_name(instance: &DesiredInstance, validated: &ValidatedRec
 pub struct ResolvedWeights<'a> {
     pub hf: Option<&'a str>,
     pub magnet: Option<&'a str>,
-    pub extra: std::collections::BTreeMap<&'a str, &'a str>,
+    pub revision: Option<&'a str>,
+    pub extra: BTreeMap<&'a str, &'a str>,
+    pub extra_magnets: BTreeMap<&'a str, &'a str>,
 }
 
 /// Overlays `[weights]` with `[profile.<profile>.weights]` per key.
@@ -876,16 +878,50 @@ pub fn resolve_weights<'a>(recipe: &'a toml::Table, profile: Option<&str>) -> Re
         None if over_hf.is_some() && over_hf != base_hf => None,
         None => base_magnet,
     };
-    let mut extra = std::collections::BTreeMap::new();
-    for w in [base, over].into_iter().flatten() {
-        for (k, v) in w
-            .get("extra")
-            .and_then(|e| e.as_table())
-            .into_iter()
-            .flatten()
-        {
-            extra.insert(k.as_str(), v.as_str().unwrap_or_default());
+    let base_revision = base
+        .and_then(|w| w.get("revision")?.as_str())
+        .filter(|s| !s.is_empty());
+    let over_revision = over.and_then(|w| w.get("revision")?.as_str());
+    let revision = over_revision.or(base_revision).filter(|s| !s.is_empty());
+    let table_of = |w: Option<&'a toml::Value>, key: &str| {
+        w.and_then(|w| w.get(key)?.as_table()).into_iter().flatten()
+    };
+    let mut extra = BTreeMap::new();
+    for (k, v) in table_of(base, "extra") {
+        extra.insert(k.as_str(), v.as_str().unwrap_or_default());
+    }
+    let mut extra_magnets = BTreeMap::new();
+    for (k, v) in table_of(base, "extra_magnets") {
+        if let Some(m) = v.as_str().filter(|s| !s.is_empty()) {
+            extra_magnets.insert(k.as_str(), m);
         }
     }
-    ResolvedWeights { hf, magnet, extra }
+    for (k, v) in table_of(over, "extra") {
+        let val = v.as_str().unwrap_or_default();
+        if extra.get(k.as_str()).copied() != Some(val) {
+            extra_magnets.remove(k.as_str());
+        }
+        extra.insert(k.as_str(), val);
+    }
+    for (k, v) in table_of(over, "extra_magnets") {
+        match v.as_str() {
+            Some(m) if !m.is_empty() => {
+                extra_magnets.insert(k.as_str(), m);
+            }
+            Some(_) => {
+                extra_magnets.remove(k.as_str());
+            }
+            None => {}
+        }
+    }
+    ResolvedWeights {
+        hf,
+        magnet,
+        revision,
+        extra,
+        extra_magnets,
+    }
 }
+
+#[cfg(test)]
+mod recipe_test;
