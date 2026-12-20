@@ -13,10 +13,7 @@ fn parse_semver(raw: &str) -> Option<Semver> {
         Some((left, b)) => {
             if b.is_empty()
                 || b.split('.').any(|seg| {
-                    seg.is_empty()
-                        || !seg
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    seg.is_empty() || !seg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
                 })
             {
                 return None;
@@ -51,11 +48,7 @@ fn parse_semver(raw: &str) -> Option<Semver> {
             return None;
         }
         for seg in p.split('.') {
-            if seg.is_empty()
-                || !seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 return None;
             }
             let numeric = seg.bytes().all(|b| b.is_ascii_digit());
