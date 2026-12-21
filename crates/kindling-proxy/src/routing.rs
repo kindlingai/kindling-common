@@ -24,8 +24,7 @@ pub(super) fn is_voice_write(method: &Method, path: &str) -> bool {
         && !matches!(*method, Method::GET | Method::HEAD)
 }
 
-/// Effective capabilities of a local upstream or remote route, derived from its primary
-/// workload plus explicit boolean flags advertised on the engine's `/v1/models` card.
+/// Effective capabilities derived from workload and model card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub llm: bool,
@@ -50,7 +49,7 @@ impl ModelCapabilities {
         let multi = is_live || conversation;
         let llm = multi || ep.workload == "llm";
         let transcribe = multi || ep.workload == "transcribe" || flag("transcribe") == Some(true);
-        // Optional audio output and streaming diarization flags from the model card.
+        // Speech and diarization flags from model card.
         let speech = ep.workload == "speech" || flag("speech") == Some(true);
         // Streaming diarizing transcribers also answer `/v1/diarize`.
         let diarize = ep.workload == "diarize"
@@ -71,7 +70,7 @@ impl ModelCapabilities {
         let conversation = is_live && realtime;
         let llm = is_live || route.workload == "llm";
         let transcribe = is_live || route.workload == "transcribe";
-        // Remote routes carry advertised speech capability and native primary workload.
+        // Advertised speech and primary remote workload.
         let speech = route.speech || route.workload == "speech";
         let diarize = route.workload == "diarize";
         Self {
@@ -98,7 +97,7 @@ impl ModelCapabilities {
         (workload == "speech" && self.speech) || (workload == "diarize" && self.diarize)
     }
 
-    /// Populates secondary capability flags onto a `/v1/models` card without overwriting engine flags.
+    /// Adds secondary capability flags without overwriting engine flags.
     pub fn annotate_card(&self, primary_workload: &str, card: &mut serde_json::Map<String, Value>) {
         if self.transcribe && primary_workload != "transcribe" {
             card.entry("transcribe".to_string())
@@ -111,7 +110,7 @@ impl ModelCapabilities {
     }
 }
 
-/// Capabilities-driven local route check (including streaming diarizing transcribers on `/v1/diarize`).
+/// Checks local route capabilities, including streaming diarization.
 pub(super) fn serves_route(ep: &Upstream, workload: &str, route_pattern: &str) -> bool {
     let caps = ModelCapabilities::from_upstream(ep);
     caps.serves_workload(&ep.workload, workload) || (route_pattern == "/v1/diarize" && caps.diarize)
