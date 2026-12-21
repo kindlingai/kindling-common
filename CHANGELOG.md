@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/kindlingai/kindling-common/compare/v0.1.2...v0.1.3) (2026-12-21)
+
+
+### Features
+
+* **proxy:** support remote LAN routes in GET /v1/models/{id} ([#8](https://github.com/kindlingai/kindling-common/issues/8)) ([3e48969](https://github.com/kindlingai/kindling-common/commit/3e489697bd89a46995f6147b1fda63ad49b0d878))
+
 ## [0.1.2](https://github.com/kindlingai/kindling-common/compare/v0.1.1...v0.1.2) (2026-12-21)
 
 
