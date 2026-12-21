@@ -181,6 +181,8 @@ pub fn parse_machine_json(json_str: &str, hostname: String) -> Result<MachinePro
         shares_host_memory,
         device_memory_bytes,
         host_memory_bytes,
+        class: (!parsed.class.is_empty()).then(|| parsed.class.clone()),
+        ram_step: (parsed.ram_step > 0).then_some(parsed.ram_step),
     };
 
     Ok(MachineProbe {
@@ -524,6 +526,8 @@ pub fn fallback_native_probe() -> MachineProbe {
             shares_host_memory,
             device_memory_bytes: if shares_host_memory { host_total } else { 0 },
             host_memory_bytes: host_total,
+            class: None,
+            ram_step: None,
         },
         device_free_bytes: None,
         host_available_bytes: host_avail,

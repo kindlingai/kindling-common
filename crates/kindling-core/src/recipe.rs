@@ -102,7 +102,7 @@ impl std::error::Error for RecipeError {}
 
 /// Parsed info-hashes extracted from a peer-to-peer magnet URI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct MagnetHashes {
+pub struct MagnetHashes {
     /// 64-char lowercase hex v2 SHA-256 info-hash (`urn:btmh:1220...`), if present.
     pub v2: Option<String>,
     /// 40-char lowercase hex v1 SHA-1 info-hash (`urn:btih:...`), if present.
@@ -297,7 +297,7 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 }
 
 /// Parses a `magnet:?` URI needing a valid btmh or btih.
-fn parse_magnet_hashes(uri: &str) -> Result<MagnetHashes, String> {
+pub fn parse_magnet_hashes(uri: &str) -> Result<MagnetHashes, String> {
     if uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("magnet URI must not contain control characters".to_string());
     }
@@ -922,6 +922,9 @@ pub fn resolve_weights<'a>(recipe: &'a toml::Table, profile: Option<&str>) -> Re
         extra_magnets,
     }
 }
+
+mod semver;
+pub use self::semver::engine_at_least;
 
 #[cfg(test)]
 mod recipe_test;

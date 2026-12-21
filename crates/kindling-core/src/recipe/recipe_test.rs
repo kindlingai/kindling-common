@@ -136,3 +136,26 @@ fn weights_revision_magnets() {
     assert_eq!(both.extra.get("tts"), Some(&EXTRA_B2));
     assert_eq!(both.extra_magnets.get("tts"), Some(&m_tts2.as_str()));
 }
+
+#[test]
+fn magnet_and_engine_gate() {
+    let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let v1 = "0123456789abcdef0123456789abcdef01234567";
+    let h = parse_magnet_hashes(&format!("magnet:?xt=urn:btmh:1220{v2}&xt=urn:btih:{v1}")).unwrap();
+    assert_eq!(h.v2.as_deref(), Some(v2));
+    assert_eq!(h.v1.as_deref(), Some(v1));
+    assert_eq!(h.primary(), Some(v2));
+    assert!(parse_magnet_hashes(&format!("magnet:?xt=urn:btih:{v1}\n")).is_err());
+
+    assert!(engine_at_least("0.8.14", ">=0.8.13"));
+    assert!(engine_at_least("v0.8.14", ">=0.8.14"));
+    assert!(engine_at_least("0.8.14", "0.8.14"));
+    assert!(engine_at_least("0.8.14", ""));
+    assert!(engine_at_least("0.8.14", ">=0.8.14-rc.1"));
+    assert!(!engine_at_least("0.8.14-rc.1", ">=0.8.14"));
+    assert!(engine_at_least("0.8.14-rc.10", ">=0.8.14-rc.2"));
+    assert!(!engine_at_least("0.8.13", ">=0.8.14"));
+    assert!(!engine_at_least("0.8.14", ">= 0.8.14"));
+    assert!(!engine_at_least("0.8.14", "<0.9.0"));
+    assert!(!engine_at_least("bad", ">=0.8.0"));
+}

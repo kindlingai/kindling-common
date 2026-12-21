@@ -173,6 +173,10 @@ pub struct MachineInventory {
     pub shares_host_memory: bool,
     pub device_memory_bytes: u64,
     pub host_memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_step: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
