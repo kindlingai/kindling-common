@@ -575,20 +575,7 @@ async fn handle_non_status_request(
             .map(endpoint_card)
             .collect();
         if !is_forwarded && let Some(router) = ctx.route.router().await {
-            for route in router.routes {
-                let caps = ModelCapabilities::from_route(&route);
-                let mut card = json!({
-                    "id": route.model,
-                    "object": "model",
-                    "owned_by": "kindling",
-                    "kindling_machine": route.machine_id,
-                    "kindling_workload": route.workload,
-                });
-                if let Some(obj) = card.as_object_mut() {
-                    caps.annotate_card(&route.workload, obj);
-                }
-                data.push(card);
-            }
+            data.extend(router.routes.iter().map(route_card));
         }
         return json_response(StatusCode::OK, &json!({"object": "list", "data": data}));
     }
@@ -600,6 +587,12 @@ async fn handle_non_status_request(
         let endpoints = ctx.route.endpoints().await;
         if let Some(ep) = endpoints.into_iter().find(|e| e.model_name == decoded) {
             return json_response(StatusCode::OK, &endpoint_card(ep));
+        }
+        if !is_forwarded
+            && let Some(router) = ctx.route.router().await
+            && let Some(route) = router.routes.iter().find(|r| r.model == decoded)
+        {
+            return json_response(StatusCode::OK, &route_card(route));
         }
         return json_response(StatusCode::NOT_FOUND, &json!({"error": "model not found"}));
     }

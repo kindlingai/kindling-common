@@ -280,6 +280,144 @@ async fn live_routes() {
     assert!(serves_route(&multi, "speech", "/v1/audio/speech"));
 }
 
+#[test]
+fn card_preserves_metadata() {
+    let mut u = ep("llm-0", "served-name", 0);
+    u.model_card = Some(json!({
+        "id": "engine-internal",
+        "object": "model",
+        "max_model_len": 32768,
+        "context_length": 32768,
+        "default_sampling": {"temperature": 0.7, "top_p": 0.9},
+        "tools": true,
+        "reasoning": true,
+        "embed": true,
+        "embedding_dimensions": 1024,
+        "image_sizes": ["1024x1024", "512x512"],
+    }));
+    let card = endpoint_card(u);
+    assert_eq!(card["id"], "served-name");
+    assert_eq!(card["kindling_workload"], "llm");
+    assert_eq!(card["max_model_len"], 32768);
+    assert_eq!(card["context_length"], 32768);
+    assert_eq!(
+        card["default_sampling"],
+        json!({"temperature": 0.7, "top_p": 0.9})
+    );
+    assert_eq!(card["tools"], true);
+    assert_eq!(card["reasoning"], true);
+    assert_eq!(card["embed"], true);
+    assert_eq!(card["embedding_dimensions"], 1024);
+    assert_eq!(card["image_sizes"], json!(["1024x1024", "512x512"]));
+}
+
+struct StubRoutes {
+    endpoints: Vec<Upstream>,
+    router: Option<RouterSpec>,
+}
+
+impl RouteTable for StubRoutes {
+    fn settings(&self) -> BoxFuture<'_, DesiredSettings> {
+        Box::pin(async { DesiredSettings::default() })
+    }
+    fn subscribe_settings(&self) -> watch::Receiver<DesiredSettings> {
+        watch::channel(DesiredSettings::default()).1
+    }
+    fn decoded_api_keys(&self) -> BoxFuture<'_, Vec<DecodedApiKey>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn endpoints(&self) -> BoxFuture<'_, Vec<Upstream>> {
+        let eps = self.endpoints.clone();
+        Box::pin(async move { eps })
+    }
+    fn router(&self) -> BoxFuture<'_, Option<RouterSpec>> {
+        let r = self.router.clone();
+        Box::pin(async move { r })
+    }
+    fn health_instances(&self) -> BoxFuture<'_, Vec<HealthInstance>> {
+        Box::pin(async { Vec::new() })
+    }
+    fn set_proxy_error(&self, _: Option<String>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn remote_model_lookup() {
+    let remote = RouterRoute {
+        model: "org/remote-voice".into(),
+        workload: "live".into(),
+        realtime: true,
+        speech: true,
+        addr: "10.0.0.2:8080".into(),
+        machine_id: "m2".into(),
+    };
+    let shadow = RouterRoute {
+        model: "local-llm".into(),
+        workload: "llm".into(),
+        realtime: false,
+        speech: false,
+        addr: "10.0.0.3:8080".into(),
+        machine_id: "m3".into(),
+    };
+    let mut local = ep("local-0", "local-llm", 0);
+    local.model_card = Some(json!({"object": "model", "max_model_len": 16384}));
+    let routes = Arc::new(StubRoutes {
+        endpoints: vec![local],
+        router: Some(RouterSpec {
+            key: "k".into(),
+            routes: vec![remote, shadow],
+        }),
+    });
+    let ctx = ProxyContext::with_route_table(routes, None, MetricsStore::new(), IdleTracker::new());
+    let peer: SocketAddr = ([127, 0, 0, 1], 12345).into();
+    let get = |uri: &'static str, forwarded: bool| {
+        let ctx = ctx.clone();
+        async move {
+            let mut b = Request::get(uri);
+            if forwarded {
+                b = b.header(HEADER_FORWARDED, "1");
+            }
+            let req = b.body(full_body(Bytes::new())).unwrap();
+            let resp = handle_request(ctx, peer, req).await;
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+
+    let want = json!({
+        "id": "org/remote-voice",
+        "object": "model",
+        "owned_by": "kindling",
+        "kindling_machine": "m2",
+        "kindling_workload": "live",
+        "transcribe": true,
+        "speech": true,
+    });
+    let (st, body) = get("/v1/models/org%2Fremote-voice", false).await;
+    assert_eq!((st, body), (StatusCode::OK, want.clone()));
+
+    let (st, _) = get("/v1/models/org%2Fremote-voice", true).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, list) = get("/v1/models", false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["data"][1], want);
+
+    // Local endpoint takes precedence over a colliding remote route.
+    let (st, body) = get("/v1/models/local-llm", false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["max_model_len"], 16384);
+    assert!(body.get("kindling_machine").is_none());
+
+    let (st, _) = get("/v1/models/local-llm", true).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = get("/v1/models/missing", false).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
 pub fn chat_pairs() -> Vec<(&'static str, [Request<ProxyBody>; 2])> {
     vec![
         (
