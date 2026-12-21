@@ -667,6 +667,21 @@ pub(super) fn endpoint_card(ep: Upstream) -> Value {
     card
 }
 
+pub(super) fn route_card(route: &RouterRoute) -> Value {
+    let caps = ModelCapabilities::from_route(route);
+    let mut card = json!({
+        "id": route.model,
+        "object": "model",
+        "owned_by": "kindling",
+        "kindling_machine": route.machine_id,
+        "kindling_workload": route.workload,
+    });
+    if let Some(obj) = card.as_object_mut() {
+        caps.annotate_card(&route.workload, obj);
+    }
+    card
+}
+
 pub(super) fn cors_preflight_response(origin: &str) -> Response<ProxyBody> {
     let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
     if let Some(headers) = builder.headers_mut() {
