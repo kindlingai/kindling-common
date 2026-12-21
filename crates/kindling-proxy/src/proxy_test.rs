@@ -265,6 +265,19 @@ async fn live_routes() {
     assert!(remote_serves_workload(&route(true), "speech"));
     assert!(!remote_serves_workload(&route(false), "speech"));
     assert!(remote_serves_workload(&route(false), "transcribe"));
+
+    // Card-advertised capabilities work regardless of primary workload.
+    let mut multi = ep("omni-0", "omni", 0);
+    multi.workload = "llm".into();
+    multi.model_card = Some(json!({"transcribe": true, "speech": true}));
+    let caps = ModelCapabilities::from_upstream(&multi);
+    assert!(caps.llm && caps.transcribe && caps.speech && !caps.conversation);
+    assert!(serves_route(
+        &multi,
+        "transcribe",
+        "/v1/audio/transcriptions"
+    ));
+    assert!(serves_route(&multi, "speech", "/v1/audio/speech"));
 }
 
 pub fn chat_pairs() -> Vec<(&'static str, [Request<ProxyBody>; 2])> {

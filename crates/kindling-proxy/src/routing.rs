@@ -24,45 +24,101 @@ pub(super) fn is_voice_write(method: &Method, path: &str) -> bool {
         && !matches!(*method, Method::GET | Method::HEAD)
 }
 
-/// `conversation` flag decides. Older cards: live with `realtime`.
-fn conversation_capable(ep: &Upstream) -> bool {
-    match ep
-        .model_card
-        .as_ref()
-        .and_then(|c| c.get("conversation"))
-        .and_then(Value::as_bool)
-    {
-        Some(flag) => flag,
-        None => ep.workload == "live" && card_flag(ep, "realtime"),
+/// Effective capabilities derived from workload and model card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub llm: bool,
+    pub transcribe: bool,
+    pub speech: bool,
+    pub diarize: bool,
+    pub realtime: bool,
+    pub conversation: bool,
+}
+
+impl ModelCapabilities {
+    pub fn from_upstream(ep: &Upstream) -> Self {
+        let flag = |key: &str| {
+            ep.model_card
+                .as_ref()
+                .and_then(|c| c.get(key))
+                .and_then(Value::as_bool)
+        };
+        let is_live = ep.workload == kindling_core::recipe::LIVE_WORKLOAD;
+        let realtime = flag("realtime") == Some(true);
+        let conversation = flag("conversation").unwrap_or(is_live && realtime);
+        let multi = is_live || conversation;
+        let llm = multi || ep.workload == "llm";
+        let transcribe = multi || ep.workload == "transcribe" || flag("transcribe") == Some(true);
+        // Speech and diarization flags from model card.
+        let speech = ep.workload == "speech" || flag("speech") == Some(true);
+        // Streaming diarizing transcribers also answer `/v1/diarize`.
+        let diarize = ep.workload == "diarize"
+            || (ep.workload == "transcribe" && realtime && flag("diarize") == Some(true));
+        Self {
+            llm,
+            transcribe,
+            speech,
+            diarize,
+            realtime,
+            conversation,
+        }
+    }
+
+    pub fn from_route(route: &RouterRoute) -> Self {
+        let is_live = route.workload == kindling_core::recipe::LIVE_WORKLOAD;
+        let realtime = route.realtime;
+        let conversation = is_live && realtime;
+        let llm = is_live || route.workload == "llm";
+        let transcribe = is_live || route.workload == "transcribe";
+        // Advertised speech and primary remote workload.
+        let speech = route.speech || route.workload == "speech";
+        let diarize = route.workload == "diarize";
+        Self {
+            llm,
+            transcribe,
+            speech,
+            diarize,
+            realtime,
+            conversation,
+        }
+    }
+
+    pub fn serves_workload(&self, primary_workload: &str, workload: &str) -> bool {
+        if primary_workload == workload {
+            return true;
+        }
+        if matches!(workload, "llm" | "transcribe") {
+            return if workload == "llm" {
+                self.llm
+            } else {
+                self.transcribe
+            };
+        }
+        (workload == "speech" && self.speech) || (workload == "diarize" && self.diarize)
+    }
+
+    /// Adds secondary capability flags without overwriting engine flags.
+    pub fn annotate_card(&self, primary_workload: &str, card: &mut serde_json::Map<String, Value>) {
+        if self.transcribe && primary_workload != "transcribe" {
+            card.entry("transcribe".to_string())
+                .or_insert(Value::Bool(true));
+        }
+        if self.speech && primary_workload != "speech" {
+            card.entry("speech".to_string())
+                .or_insert(Value::Bool(true));
+        }
     }
 }
 
-/// Live models answer chat, transcription, and card-advertised speech.
+/// Checks local route capabilities, including streaming diarization.
 pub(super) fn serves_route(ep: &Upstream, workload: &str, route_pattern: &str) -> bool {
-    // Streaming diarizing transcribers also answer `/v1/diarize`.
-    ep.workload == workload
-        || (route_pattern == "/v1/diarize" && serves_diarize(ep))
-        || (ep.workload == "live"
-            && match workload {
-                "llm" | "transcribe" => true,
-                "speech" => card_flag(ep, "speech"),
-                _ => false,
-            })
+    let caps = ModelCapabilities::from_upstream(ep);
+    caps.serves_workload(&ep.workload, workload) || (route_pattern == "/v1/diarize" && caps.diarize)
 }
 
-/// Remote live models answer chat, transcription, and advertised speech.
+/// Capabilities-driven remote route check.
 pub(super) fn remote_serves_workload(route: &RouterRoute, workload: &str) -> bool {
-    route.workload == workload
-        || (route.workload == "live"
-            && match workload {
-                "llm" | "transcribe" => true,
-                "speech" => route.speech,
-                _ => false,
-            })
-}
-
-fn serves_diarize(ep: &Upstream) -> bool {
-    ep.workload == "transcribe" && card_flag(ep, "realtime") && card_flag(ep, "diarize")
+    ModelCapabilities::from_route(route).serves_workload(&route.workload, workload)
 }
 
 /// Whether the card's `routes` cover `path`, never reserved control paths.
@@ -427,7 +483,10 @@ pub(super) async fn handle_realtime_request(
         .endpoints()
         .await
         .into_iter()
-        .filter(|ep| card_flag(ep, "realtime") && (!conversation || conversation_capable(ep)))
+        .filter(|ep| {
+            let caps = ModelCapabilities::from_upstream(ep);
+            caps.realtime && (!conversation || caps.conversation)
+        })
         .collect();
 
     if candidates.is_empty() {
@@ -442,7 +501,7 @@ pub(super) async fn handle_realtime_request(
     // Without a model, prefer transcript-only models, the older default.
     let transcript_only: Vec<Upstream> = candidates
         .iter()
-        .filter(|ep| !conversation_capable(ep))
+        .filter(|ep| !ModelCapabilities::from_upstream(ep).conversation)
         .cloned()
         .collect();
     let pool = if model.is_none()
