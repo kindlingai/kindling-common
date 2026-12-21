@@ -1,5 +1,32 @@
 use super::*;
 
+async fn buffer_request_body(
+    parts: &http::request::Parts,
+    incoming_body: ProxyBody,
+    max_multipart_body_bytes: usize,
+) -> Result<(Option<Value>, ForwardBody), Response<ProxyBody>> {
+    let content_type = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let lower = content_type.to_ascii_lowercase();
+    if lower.starts_with("multipart/form-data") {
+        let bytes = read_limited_body(incoming_body, max_multipart_body_bytes).await?;
+        Ok((None, ForwardBody::Buffered(bytes)))
+    } else if parts.method == Method::GET || parts.method == Method::HEAD {
+        Ok((None, ForwardBody::Buffered(Bytes::new())))
+    } else if lower.starts_with("image/") {
+        // Raw images lack a `model` field, so skip buffering.
+        Ok((None, ForwardBody::Streaming(Some(incoming_body))))
+    } else {
+        // JSON body up to 64 MiB.
+        let bytes = read_limited_body(incoming_body, MAX_JSON_BODY_BYTES).await?;
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        Ok((parsed, ForwardBody::Buffered(bytes)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn select_target(
     parts: &http::request::Parts,
@@ -12,50 +39,64 @@ pub(super) async fn select_target(
     max_multipart_body_bytes: usize,
 ) -> Result<SelectedTarget, Response<ProxyBody>> {
     // 1. Extract the requested model and optional affinity key.
+    let query_models = parts
+        .uri
+        .query()
+        .map(|q| query_params(q, "model"))
+        .unwrap_or_default();
+    if query_models.len() > 1 {
+        return Err(json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "duplicate model query parameter"}),
+        ));
+    }
+    let query_model = query_models.into_iter().next().filter(|s| !s.is_empty());
+
     let (maybe_model, maybe_affinity, replay_body): (Option<String>, Option<String>, ForwardBody) =
-        if let Some(query) = parts.uri.query()
-            && let Some(model) = query_param(query, "model")
-        {
-            let body = if parts.method == Method::GET || parts.method == Method::HEAD {
-                ForwardBody::Buffered(Bytes::new())
+        if let Some(model) = query_model {
+            let needs_rewrite = !matches!(parts.method, Method::GET | Method::HEAD)
+                && local_candidates
+                    .iter()
+                    .any(|c| c.upstream.model_name == model && c.rewrite_model.is_some());
+            if needs_rewrite {
+                let (parsed, body) =
+                    buffer_request_body(parts, incoming_body, max_multipart_body_bytes).await?;
+                let affinity = extract_affinity_key(route_pattern, &parts.headers, parsed.as_ref());
+                (Some(model), affinity, body)
             } else {
-                ForwardBody::Streaming(Some(incoming_body))
-            };
-            let affinity = extract_affinity_key(route_pattern, &parts.headers, None);
-            (Some(model), affinity, body)
+                let body = if parts.method == Method::GET || parts.method == Method::HEAD {
+                    ForwardBody::Buffered(Bytes::new())
+                } else {
+                    ForwardBody::Streaming(Some(incoming_body))
+                };
+                let affinity = extract_affinity_key(route_pattern, &parts.headers, None);
+                (Some(model), affinity, body)
+            }
         } else {
+            let (parsed, body) =
+                buffer_request_body(parts, incoming_body, max_multipart_body_bytes).await?;
             let content_type = parts
                 .headers
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            let is_multipart = content_type
+            let model = if content_type
                 .to_ascii_lowercase()
-                .starts_with("multipart/form-data");
-
-            if is_multipart {
-                // Buffer multipart, up to the limit, to read `model`.
-                let bytes = read_limited_body(incoming_body, max_multipart_body_bytes).await?;
-                let model = extract_multipart_model(content_type, bytes.clone()).await;
-                let affinity = extract_affinity_key(route_pattern, &parts.headers, None);
-                (model, affinity, ForwardBody::Buffered(bytes))
-            } else if parts.method == Method::GET || parts.method == Method::HEAD {
-                let affinity = extract_affinity_key(route_pattern, &parts.headers, None);
-                (None, affinity, ForwardBody::Buffered(Bytes::new()))
-            } else if content_type.to_ascii_lowercase().starts_with("image/") {
-                // Raw images lack a `model` field, so skip buffering.
-                let affinity = extract_affinity_key(route_pattern, &parts.headers, None);
-                (None, affinity, ForwardBody::Streaming(Some(incoming_body)))
+                .starts_with("multipart/form-data")
+            {
+                match &body {
+                    ForwardBody::Buffered(bytes) => {
+                        extract_multipart_model(content_type, bytes.clone()).await
+                    }
+                    ForwardBody::Streaming(_) => None,
+                }
             } else {
-                // JSON body up to 64 MiB.
-                let bytes = read_limited_body(incoming_body, MAX_JSON_BODY_BYTES).await?;
-                let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-                let model = parsed
+                parsed
                     .as_ref()
-                    .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
-                let affinity = extract_affinity_key(route_pattern, &parts.headers, parsed.as_ref());
-                (model, affinity, ForwardBody::Buffered(bytes))
-            }
+                    .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
+            };
+            let affinity = extract_affinity_key(route_pattern, &parts.headers, parsed.as_ref());
+            (model, affinity, body)
         };
 
     let now = Instant::now();
@@ -178,7 +219,7 @@ async fn extract_multipart_model(content_type: &str, bytes: Bytes) -> Option<Str
     let byte_stream = stream::once(async move { Ok::<Bytes, std::io::Error>(bytes) });
     let mut multipart = multer::Multipart::new(byte_stream, boundary);
     while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() == Some("model") {
+        if field.name() == Some("model") && field.file_name().is_none() {
             return field
                 .text()
                 .await
@@ -293,7 +334,7 @@ pub(super) async fn forward_to_upstream(
 
     // LAN forwarding: 3s connect, 502 on error, no metrics.
     if target.instance_id.is_none() {
-        let Some((req_body, content_length)) = body.take_for_target(&parts, None) else {
+        let Some((req_body, content_length)) = body.take_for_target(&parts, None).await else {
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error": "missing request body"}),
@@ -323,8 +364,9 @@ pub(super) async fn forward_to_upstream(
     loop {
         let instance_id = target.instance_id.clone().unwrap();
         tried.push(instance_id.clone());
-        let Some((req_body, content_length)) =
-            body.take_for_target(&parts, target.rewrite_model.as_deref())
+        let Some((req_body, content_length)) = body
+            .take_for_target(&parts, target.rewrite_model.as_deref())
+            .await
         else {
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -761,12 +803,16 @@ pub(super) fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-/// First non-empty value of `key` in a query, percent-decoded.
-pub(super) fn query_param(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key && !v.is_empty()).then(|| percent_decode(v))
-    })
+/// All percent-decoded values for `key` in a query.
+pub(super) fn query_params(query: &str, key: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(k) == key).then(|| percent_decode(v))
+        })
+        .collect()
 }
 
 pub(super) fn percent_decode(input: &str) -> String {

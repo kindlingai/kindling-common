@@ -482,10 +482,32 @@ pub(super) async fn handle_realtime_request(
 
     // 2. Pick a local endpoint. Conversations never get transcript-only models.
     let query = req.uri().query().unwrap_or("");
-    let model = query_param(query, "model");
-    let intent = query_param(query, "intent");
+    let models = query_params(query, "model");
+    let intents = query_params(query, "intent");
+    if models.len() > 1 || intents.len() > 1 {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "duplicate model or intent query parameter"}),
+        );
+    }
+    let model = models.into_iter().next().filter(|s| !s.is_empty());
+    let intent = intents.into_iter().next();
+    if let Some(ref val) = intent
+        && !matches!(val.as_str(), "transcription" | "conversation")
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "unsupported realtime intent"}),
+        );
+    }
     let conversation = intent.as_deref() == Some("conversation");
-    let candidates: Vec<LocalEndpoint> = effective_endpoints(ctx.route.endpoints().await)
+    let router = if req.headers().contains_key(HEADER_FORWARDED) {
+        None
+    } else {
+        ctx.route.router().await
+    };
+    let remote = router.as_ref().map(|r| r.routes.as_slice()).unwrap_or(&[]);
+    let candidates: Vec<LocalEndpoint> = effective_endpoints(ctx.route.endpoints().await, remote)
         .into_iter()
         .filter(|ep| {
             let caps = ModelCapabilities::from_upstream(&ep.upstream);
@@ -529,6 +551,9 @@ pub(super) async fn handle_realtime_request(
     .cloned() else {
         return model_not_found_response(pool, &[]);
     };
+    let force_transcription = chosen_ep.is_companion()
+        && !ModelCapabilities::from_upstream(&chosen_ep.upstream).conversation;
+    let rewrite_model = chosen_ep.rewrite_model;
     let chosen = chosen_ep.upstream;
 
     // 3. Build upstream WebSocket upgrade request.
@@ -537,17 +562,8 @@ pub(super) async fn handle_realtime_request(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/realtime");
-    let path_and_query = match chosen_ep.rewrite_model.as_deref() {
-        Some(target_model) => {
-            let rewritten = rewrite_query_model(raw_pq, target_model);
-            if intent.is_none() {
-                ensure_transcription_intent(&rewritten)
-            } else {
-                rewritten
-            }
-        }
-        None => raw_pq.to_string(),
-    };
+    let path_and_query =
+        rewrite_realtime_query(raw_pq, rewrite_model.as_deref(), force_transcription);
     // The engine routes origin-form targets on this direct connection.
     let rewritten_protocols = rewrite_ws_protocols(req.headers());
     let mut up_builder = Request::builder().method(Method::GET).uri(&path_and_query);
