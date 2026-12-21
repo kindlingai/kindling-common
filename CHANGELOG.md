@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/kindlingai/kindling-common/compare/v0.1.1...v0.1.2) (2026-12-21)
+
+
+### Features
+
+* **proxy:** route live models across llm, transcribe, and speech ([#5](https://github.com/kindlingai/kindling-common/issues/5)) ([a9ca56d](https://github.com/kindlingai/kindling-common/commit/a9ca56db7664eb072c62a94f82b95f19ed7d0e7a))
+
 ## [0.1.1](https://github.com/kindlingai/kindling-common/compare/v0.1.0...v0.1.1) (2026-12-21)
 
 
