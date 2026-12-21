@@ -5,7 +5,7 @@ pub(super) async fn select_target(
     parts: &http::request::Parts,
     incoming_body: ProxyBody,
     route_pattern: &str,
-    local_candidates: &[Upstream],
+    local_candidates: &[LocalEndpoint],
     remote_routes: &[RouterRoute],
     router_key: Option<&str>,
     health: &UpstreamHealth,
@@ -71,7 +71,7 @@ pub(super) async fn select_target(
         ) {
             return Ok(SelectedTarget {
                 target: local_target(ep),
-                local_model: Some(ep.model_name.clone()),
+                local_model: Some(ep.upstream.model_name.clone()),
                 affinity_key: maybe_affinity,
                 body: replay_body,
             });
@@ -86,6 +86,7 @@ pub(super) async fn select_target(
                     instance_id: None,
                     in_flight: None,
                     meter: false,
+                    rewrite_model: None,
                 },
                 local_model: None,
                 affinity_key: None,
@@ -99,12 +100,12 @@ pub(super) async fn select_target(
     if parts.uri.path() == "/v1/audio/transcriptions" {
         let mut files = local_candidates
             .iter()
-            .filter(|ep| !card_flag(ep, "realtime"));
+            .filter(|ep| !ep.is_companion() && !card_flag(&ep.upstream, "realtime"));
         if let Some(first) = files.next()
-            && files.all(|ep| ep.model_name == first.model_name)
+            && files.all(|ep| ep.upstream.model_name == first.upstream.model_name)
             && let Some(ep) = pick_upstream_with_health(
                 local_candidates,
-                &first.model_name,
+                &first.upstream.model_name,
                 health,
                 &[],
                 maybe_affinity.as_deref(),
@@ -113,7 +114,7 @@ pub(super) async fn select_target(
         {
             return Ok(SelectedTarget {
                 target: local_target(ep),
-                local_model: Some(ep.model_name.clone()),
+                local_model: Some(ep.upstream.model_name.clone()),
                 affinity_key: maybe_affinity,
                 body: replay_body,
             });
@@ -127,11 +128,11 @@ pub(super) async fn select_target(
         health,
         maybe_affinity.as_deref(),
         now,
-    ) && !(voice_write && ep.workload != "speech")
+    ) && !(voice_write && ep.upstream.workload != "speech")
     {
         return Ok(SelectedTarget {
             target: local_target(ep),
-            local_model: Some(ep.model_name.clone()),
+            local_model: Some(ep.upstream.model_name.clone()),
             affinity_key: maybe_affinity,
             body: replay_body,
         });
@@ -148,6 +149,7 @@ pub(super) async fn select_target(
                 instance_id: None,
                 in_flight: None,
                 meter: false,
+                rewrite_model: None,
             },
             local_model: None,
             affinity_key: None,
@@ -189,11 +191,14 @@ async fn extract_multipart_model(content_type: &str, bytes: Bytes) -> Option<Str
 }
 
 pub(super) fn model_not_found_response(
-    local_candidates: &[Upstream],
+    local_candidates: &[LocalEndpoint],
     remote_routes: &[RouterRoute],
 ) -> Response<ProxyBody> {
     let mut models: Vec<&str> = Vec::new();
-    for name in local_candidates.iter().map(|c| c.model_name.as_str()) {
+    for name in local_candidates
+        .iter()
+        .map(|c| c.upstream.model_name.as_str())
+    {
         if !models.contains(&name) {
             models.push(name);
         }
@@ -216,12 +221,17 @@ fn build_upstream_request(
     target: &Target,
     parts: &http::request::Parts,
     body: ProxyBody,
+    content_length: Option<usize>,
 ) -> Result<Request<ProxyBody>, Response<ProxyBody>> {
-    let path_and_query = parts
+    let raw_pq = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
+    let path_and_query = match target.rewrite_model.as_deref() {
+        Some(model) => rewrite_query_model(raw_pq, model),
+        None => raw_pq.to_string(),
+    };
     let upstream_uri_str = format!("http://{}{}", target.authority, path_and_query);
     let Ok(upstream_uri) = upstream_uri_str.parse::<Uri>() else {
         return Err(json_response(
@@ -236,10 +246,13 @@ fn build_upstream_request(
         .uri(upstream_uri);
     if let Some(headers) = req_builder.headers_mut() {
         for (name, val) in &parts.headers {
-            if should_strip_header(name) {
+            if should_strip_header(name) || (content_length.is_some() && name == CONTENT_LENGTH) {
                 continue;
             }
             headers.append(name.clone(), val.clone());
+        }
+        if let Some(len) = content_length {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
         }
         if let Ok(host_val) = HeaderValue::from_str(&target.authority) {
             headers.insert(HOST, host_val);
@@ -266,7 +279,7 @@ fn build_upstream_request(
 pub(super) async fn forward_to_upstream(
     ctx: ProxyContext,
     selected: SelectedTarget,
-    local_candidates: &[Upstream],
+    local_candidates: &[LocalEndpoint],
     route_pattern: String,
     key_id: Option<String>,
     parts: http::request::Parts,
@@ -280,13 +293,13 @@ pub(super) async fn forward_to_upstream(
 
     // LAN forwarding: 3s connect, 502 on error, no metrics.
     if target.instance_id.is_none() {
-        let Some(req_body) = body.take_body() else {
+        let Some((req_body, content_length)) = body.take_for_target(&parts, None) else {
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error": "missing request body"}),
             );
         };
-        let upstream_req = match build_upstream_request(&target, &parts, req_body) {
+        let upstream_req = match build_upstream_request(&target, &parts, req_body, content_length) {
             Ok(req) => req,
             Err(resp) => return resp,
         };
@@ -310,13 +323,15 @@ pub(super) async fn forward_to_upstream(
     loop {
         let instance_id = target.instance_id.clone().unwrap();
         tried.push(instance_id.clone());
-        let Some(req_body) = body.take_body() else {
+        let Some((req_body, content_length)) =
+            body.take_for_target(&parts, target.rewrite_model.as_deref())
+        else {
             return json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error": "missing request body"}),
             );
         };
-        let upstream_req = match build_upstream_request(&target, &parts, req_body) {
+        let upstream_req = match build_upstream_request(&target, &parts, req_body, content_length) {
             Ok(req) => req,
             Err(resp) => return resp,
         };
