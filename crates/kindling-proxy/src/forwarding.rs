@@ -54,11 +54,11 @@ pub(super) async fn select_target(
 
     let (maybe_model, maybe_affinity, replay_body): (Option<String>, Option<String>, ForwardBody) =
         if let Some(model) = query_model {
-            let needs_rewrite = !matches!(parts.method, Method::GET | Method::HEAD)
+            let buffer_companion = !matches!(parts.method, Method::GET | Method::HEAD)
                 && local_candidates
                     .iter()
-                    .any(|c| c.upstream.model_name == model && c.rewrite_model.is_some());
-            if needs_rewrite {
+                    .any(|c| c.upstream.model_name == model && c.companion);
+            if buffer_companion {
                 let (parsed, body) =
                     buffer_request_body(parts, incoming_body, max_multipart_body_bytes).await?;
                 let affinity = extract_affinity_key(route_pattern, &parts.headers, parsed.as_ref());

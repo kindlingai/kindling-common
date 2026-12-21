@@ -478,10 +478,10 @@ fn live_up(id: &str, name: &str, addr: &str) -> Upstream {
 
 async fn spawn_echo(tag: &'static str) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
     let h = tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
+        while let Ok((s, _)) = l.accept().await {
             tokio::spawn(async move {
                 let svc = service_fn(move |mut req: Request<Incoming>| async move {
                     if tag == "503" {
@@ -493,12 +493,31 @@ async fn spawn_echo(tag: &'static str) -> (String, tokio::task::JoinHandle<()>) 
                     if req.headers().contains_key(CONNECTION) && req.headers().contains_key(UPGRADE)
                     {
                         let up = hyper::upgrade::on(&mut req);
+                        let key = req
+                            .headers()
+                            .get("sec-websocket-key")
+                            .and_then(|v| v.to_str().ok());
+                        let acc = match key {
+                            Some("dGhlIHNhbXBsZSBub25jZQ==") => "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+                            _ => "bad",
+                        };
                         tokio::spawn(async move {
-                            if let Ok(io) = up.await {
-                                let (mut io, mut b) = (TokioIo::new(io), [0u8; 4]);
-                                if io.read_exact(&mut b).await.is_ok() {
-                                    let _ = io.write_all(uri.as_bytes()).await;
-                                    let _ = io.write_all(&b).await;
+                            let (Ok(io), mut h) = (up.await, [0u8; 6]) else {
+                                return;
+                            };
+                            let mut io = TokioIo::new(io);
+                            if io.read_exact(&mut h).await.is_ok()
+                                && h[0] == 0x81
+                                && h[1] & 0x80 != 0
+                            {
+                                let mut d = vec![0u8; (h[1] & 0x7f) as usize];
+                                if io.read_exact(&mut d).await.is_ok() {
+                                    for (i, b) in d.iter_mut().enumerate() {
+                                        *b ^= h[2 + (i % 4)];
+                                    }
+                                    let out = [uri.as_bytes(), &d].concat();
+                                    let frame = [&[0x81, out.len() as u8], out.as_slice()].concat();
+                                    let _ = io.write_all(&frame).await;
                                 }
                             }
                         });
@@ -506,24 +525,17 @@ async fn spawn_echo(tag: &'static str) -> (String, tokio::task::JoinHandle<()>) 
                             .status(StatusCode::SWITCHING_PROTOCOLS)
                             .header(UPGRADE, "websocket")
                             .header(CONNECTION, "Upgrade")
-                            .header(SEC_WEBSOCKET_ACCEPT, "ok")
+                            .header(SEC_WEBSOCKET_ACCEPT, acc)
                             .body(full_body(Bytes::new()))
                             .unwrap();
                         return Ok::<_, Infallible>(r);
                     }
                     let (parts, body) = req.into_parts();
-                    let hdr = |k: &str| {
-                        parts
-                            .headers
-                            .get(k)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string)
-                    };
+                    let hdr = |k| parts.headers.get(k).and_then(|v| v.to_str().ok());
                     let raw = body.collect().await.unwrap().to_bytes();
                     let p = json!({
                         "tag": tag, "uri": uri, "cl": hdr("content-length"),
-                        "fwd": hdr(HEADER_FORWARDED), "body": String::from_utf8_lossy(&raw),
-                        "raw": raw.as_ref(),
+                        "fwd": hdr(HEADER_FORWARDED), "body": String::from_utf8_lossy(&raw), "raw": raw.as_ref(),
                     });
                     Ok::<_, Infallible>(json_response(StatusCode::OK, &p))
                 });
@@ -545,41 +557,36 @@ fn route_ctx(endpoints: Vec<Upstream>, router: Option<RouterSpec>, realtime: boo
     ProxyContext::with_route_table(r, None, MetricsStore::new(), IdleTracker::new())
 }
 
-fn get_req(uri: &str) -> Request<ProxyBody> {
-    Request::get(uri).body(full_body(Bytes::new())).unwrap()
+fn get_req(u: &str) -> Request<ProxyBody> {
+    Request::get(u).body(full_body(Bytes::new())).unwrap()
 }
-
-fn json_req(path: &str, body: Value) -> Request<ProxyBody> {
+fn post_m(p: &str, m: &str) -> Request<ProxyBody> {
+    json_req(p, json!({"model": m}))
+}
+fn ws_req(u: &str) -> Request<ProxyBody> {
+    Request::get(u)
+        .header(UPGRADE, "websocket")
+        .body(full_body(Bytes::new()))
+        .unwrap()
+}
+fn json_req(p: &str, body: Value) -> Request<ProxyBody> {
     let raw = body.to_string();
-    Request::post(path)
+    Request::post(p)
         .header(CONTENT_TYPE, "application/json")
         .header(CONTENT_LENGTH, raw.len().to_string())
         .body(full_body(Bytes::from(raw)))
         .unwrap()
 }
 
-fn post_m(path: &str, model: &str) -> Request<ProxyBody> {
-    json_req(path, json!({"model": model}))
-}
-
-fn ws_req(uri: &str) -> Request<ProxyBody> {
-    Request::get(uri)
-        .header(UPGRADE, "websocket")
-        .body(full_body(Bytes::new()))
-        .unwrap()
-}
-
-fn mp_req(path: &str, file: &[u8], model: Option<&str>) -> Request<ProxyBody> {
-    let mut b = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n"
-        .to_vec();
-    b.extend_from_slice(file);
-    b.extend_from_slice(b"\r\n");
+fn mp_req(p: &str, file: &[u8], model: Option<&str>) -> Request<ProxyBody> {
+    let head = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n";
+    let mut b = [head.as_slice(), file, b"\r\n"].concat();
     if let Some(m) = model {
-        let p = format!("--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{m}\r\n");
-        b.extend_from_slice(p.as_bytes());
+        let part = format!("--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{m}\r\n");
+        b.extend_from_slice(part.as_bytes());
     }
     b.extend_from_slice(b"--b--\r\n");
-    Request::post(path)
+    Request::post(p)
         .header(CONTENT_TYPE, "multipart/form-data; boundary=b")
         .header(CONTENT_LENGTH, b.len().to_string())
         .body(full_body(Bytes::from(b)))
@@ -587,10 +594,16 @@ fn mp_req(path: &str, file: &[u8], model: Option<&str>) -> Request<ProxyBody> {
 }
 
 async fn send(ctx: &ProxyContext, req: Request<ProxyBody>) -> (StatusCode, Value) {
-    let resp = handle_request(ctx.clone(), ([127, 0, 0, 1], 12345).into(), req).await;
-    let st = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    let r = handle_request(ctx.clone(), ([127, 0, 0, 1], 12345).into(), req).await;
+    let st = r.status();
+    let b = r.into_body().collect().await.unwrap().to_bytes();
+    (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+async fn ok(ctx: &ProxyContext, req: Request<ProxyBody>) -> Value {
+    let (st, v) = send(ctx, req).await;
+    assert_eq!(st, StatusCode::OK);
+    v
 }
 
 fn ids(list: &Value) -> Vec<&str> {
@@ -615,14 +628,12 @@ async fn companion_cards() {
         eff.iter().filter(|e| e.upstream.model_name == TTS).count(),
         2
     );
-
     let ctx = route_ctx(vec![r0, r1], None, false);
-    let (st, list) = send(&ctx, get_req("/v1/models")).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(ids(&list), vec![LIVE, LLM, STT, TTS]);
-
-    let (st, llm) = send(&ctx, get_req(&format!("/v1/models/{LLM}"))).await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ids(&ok(&ctx, get_req("/v1/models")).await),
+        [LIVE, LLM, STT, TTS]
+    );
+    let llm = ok(&ctx, get_req(&format!("/v1/models/{LLM}"))).await;
     assert_eq!(llm["kindling_workload"], "llm");
     for k in "chat tools reasoning guided context_length max_model_len slots kv_cache_tokens default_sampling default_reasoning_effort default_thinking_budget vision vision_model audio audio_model object owned_by created".split(' ') {
         assert!(llm.get(k).is_some(), "missing {k}");
@@ -630,85 +641,76 @@ async fn companion_cards() {
     for k in "realtime conversation transcribe speech stream_asr_model stream_asr_sample_rate speech_model sample_rate codebooks vad".split(' ') {
         assert!(llm.get(k).is_none(), "unexpected {k}");
     }
-
-    let (st, stt) = send(&ctx, get_req(&format!("/v1/models/{STT}"))).await;
-    assert_eq!(st, StatusCode::OK);
-    let stt_w = json!({
-        "kindling_workload": "transcribe", "realtime": true, "transcribe": true,
-        "vad": "silero_vad", "stream_asr_model": "nemotron_asr_stream", "stream_asr_frame_ms": 80,
-    });
-    for (k, v) in stt_w.as_object().unwrap() {
-        assert_eq!(&stt[k], v);
-    }
+    let stt = ok(&ctx, get_req(&format!("/v1/models/{STT}"))).await;
+    assert_eq!(stt["kindling_workload"], "transcribe");
+    assert!(stt["realtime"] == true && stt["transcribe"] == true && stt["vad"] == "silero_vad");
+    assert!(stt["stream_asr_model"] == "nemotron_asr_stream" && stt["stream_asr_frame_ms"] == 80);
     assert!(stt.get("conversation").is_none() && stt.get("speech").is_none());
-
-    let (st, tts) = send(&ctx, get_req(&format!("/v1/models/{TTS}"))).await;
-    assert_eq!(st, StatusCode::OK);
-    let tts_w = json!({
-        "kindling_workload": "speech", "speech": true,
-        "speech_model": TTS, "sample_rate": 24000, "codebooks": 8,
-    });
-    for (k, v) in tts_w.as_object().unwrap() {
-        assert_eq!(&tts[k], v);
-    }
+    let tts = ok(&ctx, get_req(&format!("/v1/models/{TTS}"))).await;
+    assert!(tts["kindling_workload"] == "speech" && tts["speech"] == true);
+    assert!(tts["speech_model"] == TTS && tts["sample_rate"] == 24000 && tts["codebooks"] == 8);
     assert!(tts.get("realtime").is_none() && tts.get("chat").is_none());
-
-    // Non-`-live` names get `-llm`, custom ASR passes through.
     let mut custom = live_up("c", "voice", "127.0.0.1:9");
-    custom.model_card = Some(
-        json!({"realtime": true, "stream_asr_model": "my-asr", "speech": true, "speech_model": "voice"}),
-    );
     let mut edge = live_up("e", "-live", "127.0.0.1:9");
+    let c_card = json!({"realtime": true, "stream_asr_model": "my-asr", "speech": true, "speech_model": "voice"});
+    custom.model_card = Some(c_card);
     edge.model_card = Some(json!({"realtime": true, "stream_asr_model": ""}));
-    let got: Vec<_> = effective_endpoints(vec![custom, edge], &[])
-        .into_iter()
-        .map(|e| e.upstream.model_name)
-        .collect();
-    assert_eq!(
-        got,
-        vec!["voice", "-live", "voice-llm", "my-asr", "-live-llm"]
-    );
+    let eps = effective_endpoints(vec![custom, edge], &[]);
+    let got: Vec<_> = eps.into_iter().map(|e| e.upstream.model_name).collect();
+    assert_eq!(got, ["voice", "-live", "voice-llm", "my-asr", "-live-llm"]);
 }
 
 #[tokio::test]
 async fn companion_precedence() {
-    let (live_addr, live_srv) = spawn_echo("live").await;
-    let (ded_addr, ded_srv) = spawn_echo("dedicated").await;
-    let c1 = Some(json!({"owned_by": "ded-llm"}));
-    let c2 = Some(json!({"owned_by": "ded-tts", "speech": true}));
-    let c3 = Some(json!({"owned_by": "ded-asr", "realtime": true}));
+    let (la, ls) = spawn_echo("live").await;
+    let (da, ds) = spawn_echo("dedicated").await;
+    let (ra, rs) = spawn_echo("remote").await;
+    let ded = |i, m, w, c| up(i, m, w, &da, Some(c));
     let eps = vec![
-        live_up("live-0", LIVE, &live_addr),
-        up("llm-0", LLM, "llm", &ded_addr, c1),
-        up("tts-0", TTS, "speech", &ded_addr, c2),
-        up("asr-0", STT, "transcribe", &ded_addr, c3),
+        live_up("live-0", LIVE, &la),
+        ded("llm-0", LLM, "llm", json!({"owned_by": "ded-llm"})),
+        ded(
+            "tts-0",
+            TTS,
+            "speech",
+            json!({"owned_by": "ded-tts", "speech": true}),
+        ),
+        ded(
+            "asr-0",
+            STT,
+            "transcribe",
+            json!({"owned_by": "ded-asr", "realtime": true}),
+        ),
     ];
     let ctx = route_ctx(eps, None, true);
     for (id, owner) in [(LLM, "ded-llm"), (TTS, "ded-tts"), (STT, "ded-asr")] {
-        let (st, card) = send(&ctx, get_req(&format!("/v1/models/{id}"))).await;
-        assert!(st == StatusCode::OK && card["owned_by"] == owner);
+        assert_eq!(
+            ok(&ctx, get_req(&format!("/v1/models/{id}"))).await["owned_by"],
+            owner
+        );
     }
-    let (st, echo) = send(&ctx, post_m("/v1/chat/completions", LLM)).await;
-    assert!(st == StatusCode::OK && echo["tag"] == "dedicated" && body_model(&echo) == LLM);
-
-    // Remote route beats local companion and `/v1/models` deduplicates.
-    let (rem_addr, rem_srv) = spawn_echo("remote").await;
+    let e = ok(&ctx, post_m("/v1/chat/completions", LLM)).await;
+    assert!(e["tag"] == "dedicated" && body_model(&e) == LLM);
     let routes = vec![
-        rr(TTS, "speech", false, true, &rem_addr, "m2"),
+        rr(TTS, "speech", false, true, &ra, "m2"),
         rr(LIVE, "live", true, true, "127.0.0.1:9", "m2"),
     ];
-    let router = Some(RouterSpec {
+    let spec = Some(RouterSpec {
         key: "rk".into(),
         routes,
     });
-    let rctx = route_ctx(vec![live_up("live-1", LIVE, &live_addr)], router, true);
-    let (st, list) = send(&rctx, get_req("/v1/models")).await;
-    assert!(st == StatusCode::OK && ids(&list) == vec![LIVE, LLM, STT, TTS]);
-    let (_, dcard) = send(&rctx, get_req(&format!("/v1/models/{TTS}"))).await;
-    assert_eq!(dcard["kindling_machine"], "m2");
-    let (st, echo) = send(&rctx, post_m("/v1/audio/speech", TTS)).await;
-    assert!(st == StatusCode::OK && echo["tag"] == "remote" && echo["fwd"] == "1");
-    for h in [live_srv, ded_srv, rem_srv] {
+    let rctx = route_ctx(vec![live_up("live-1", LIVE, &la)], spec, true);
+    assert_eq!(
+        ids(&ok(&rctx, get_req("/v1/models")).await),
+        [LIVE, LLM, STT, TTS]
+    );
+    assert_eq!(
+        ok(&rctx, get_req(&format!("/v1/models/{TTS}"))).await["kindling_machine"],
+        "m2"
+    );
+    let e = ok(&rctx, post_m("/v1/audio/speech", TTS)).await;
+    assert!(e["tag"] == "remote" && e["fwd"] == "1");
+    for h in [ls, ds, rs] {
         h.abort();
     }
 }
@@ -716,16 +718,15 @@ async fn companion_precedence() {
 #[tokio::test]
 async fn companion_gating() {
     let (addr, srv) = spawn_echo("live").await;
+    let (asr_addr, asr_srv) = spawn_echo("dedicated-asr").await;
     let live = live_up("live-0", LIVE, &addr);
     let ctx = route_ctx(vec![live.clone()], None, true);
     let mp = |m| mp_req("/v1/audio/transcriptions", b"WAV", m);
-
-    // Allowed companion routes and no-model fallbacks return 200.
     for p in "/v1/chat/completions /v1/completions /v1/responses /v1/messages /tokenize".split(' ')
     {
-        assert_eq!(send(&ctx, post_m(p, LLM)).await.0, StatusCode::OK);
+        ok(&ctx, post_m(p, LLM)).await;
     }
-    let ok_reqs = [
+    for req in [
         mp(Some(STT)),
         post_m("/v1/audio/speech", TTS),
         get_req(&format!("/v1/audio/voices?model={TTS}")),
@@ -736,12 +737,9 @@ async fn companion_gating() {
         json_req("/v1/audio/speech", json!({"input": "hi"})),
         get_req("/v1/audio/voices"),
         ws_req("/v1/realtime?intent=transcription"),
-    ];
-    for req in ok_reqs {
-        assert_eq!(send(&ctx, req).await.0, StatusCode::OK);
+    ] {
+        ok(&ctx, req).await;
     }
-
-    // Cross-workload and encoded-intent bypasses return 404.
     for req in [
         mp(Some(LLM)),
         post_m("/v1/audio/speech", LLM),
@@ -757,42 +755,30 @@ async fn companion_gating() {
     ] {
         assert_eq!(send(&ctx, req).await.0, StatusCode::NOT_FOUND);
     }
-
-    // Duplicate or unsupported realtime query keys return 400.
-    for suffix in [
+    for s in [
         "intent=transcription&%69ntent=conversation",
         &format!("%6dodel={LIVE}&intent=transcription"),
         "intent=bogus",
     ] {
-        let u = format!("/v1/realtime?model={STT}&{suffix}");
+        let u = format!("/v1/realtime?model={STT}&{s}");
         assert_eq!(send(&ctx, ws_req(&u)).await.0, StatusCode::BAD_REQUEST);
     }
-
-    // STT companion omits `realtime` when backing live card lacks it.
     let mut no_rt = live.clone();
     no_rt.model_card.as_mut().unwrap()["realtime"] = json!(false);
     let ctx_nr = route_ctx(vec![no_rt], None, true);
-    let (st, card) = send(&ctx_nr, get_req(&format!("/v1/models/{STT}"))).await;
-    assert!(st == StatusCode::OK && card.get("realtime").is_none());
-    let rt_u = format!("/v1/realtime?model={STT}&intent=transcription");
+    let card = ok(&ctx_nr, get_req(&format!("/v1/models/{STT}"))).await;
+    assert!(card.get("realtime").is_none());
+    let u = format!("/v1/realtime?model={STT}&intent=transcription");
     assert_eq!(
-        send(&ctx_nr, ws_req(&rt_u)).await.0,
+        send(&ctx_nr, ws_req(&u)).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(send(&ctx_nr, mp(Some(STT))).await.0, StatusCode::OK);
-
-    // Dedicated streaming ASR stays default for no-model realtime transcription.
-    let (asr_addr, asr_srv) = spawn_echo("dedicated-asr").await;
-    let ded = up(
-        "asr-0",
-        "parakeet",
-        "transcribe",
-        &asr_addr,
-        Some(json!({"realtime": true})),
-    );
-    let ctx2 = route_ctx(vec![live, ded], None, true);
-    let (st, echo) = send(&ctx2, ws_req("/v1/realtime?intent=transcription")).await;
-    assert!(st == StatusCode::OK && echo["tag"] == "dedicated-asr");
+    ok(&ctx_nr, mp(Some(STT))).await;
+    let c = Some(json!({"realtime": true}));
+    let ded = up("asr-0", "parakeet", "transcribe", &asr_addr, c);
+    let dctx = route_ctx(vec![live, ded], None, true);
+    let e = ok(&dctx, ws_req("/v1/realtime?intent=transcription")).await;
+    assert_eq!(e["tag"], "dedicated-asr");
     srv.abort();
     asr_srv.abort();
 }
@@ -801,35 +787,30 @@ async fn companion_gating() {
 async fn companion_rewrites() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (addr, srv) = spawn_echo("live").await;
+    let (fail_addr, fail_srv) = spawn_echo("503").await;
+    let cl_eq = |e: &Value, n: usize| e["cl"].as_str().and_then(|s| s.parse().ok()) == Some(n);
     let ctx = route_ctx(vec![live_up("live-0", LIVE, &addr)], None, true);
+    let echo = ok(&ctx, post_m("/v1/chat/completions", LLM)).await;
+    assert!(body_model(&echo) == LIVE && cl_eq(&echo, echo["body"].as_str().unwrap().len()));
 
-    // JSON rewrite updates `model` and `Content-Length`.
-    let (st, echo) = send(&ctx, post_m("/v1/chat/completions", LLM)).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body_model(&echo), LIVE);
-    assert_eq!(echo["cl"], echo["body"].as_str().unwrap().len().to_string());
-
-    // Multipart preserves binary audio with embedded LF boundary byte-for-byte.
-    let mut audio = vec![0x00, 0xFF, 0xFE, 0x80];
-    audio.extend_from_slice(
-        b"\n--b\nContent-Disposition: form-data; name=\"model\"\n\nfake\n--b--\n",
-    );
-    audio.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    let (st, echo) = send(&ctx, mp_req("/v1/audio/transcriptions", &audio, Some(STT))).await;
+    // Multipart preserves binary audio with embedded LF boundary.
+    let fake = b"\n--b\nContent-Disposition: form-data; name=\"model\"\n\nfake\n--b--\n";
+    let audio = [
+        &[0x00, 0xFF, 0xFE, 0x80][..],
+        fake,
+        &[0xDE, 0xAD, 0xBE, 0xEF],
+    ]
+    .concat();
+    let echo = ok(&ctx, mp_req("/v1/audio/transcriptions", &audio, Some(STT))).await;
     let raw: Vec<u8> = echo["raw"]
         .as_array()
         .unwrap()
         .iter()
         .map(|n| n.as_u64().unwrap() as u8)
         .collect();
-    assert_eq!(
-        (st, echo["cl"].as_str()),
-        (StatusCode::OK, Some(raw.len().to_string().as_str()))
-    );
-    let mut mp = multer::Multipart::new(
-        stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(raw)) }),
-        "b",
-    );
+    assert!(cl_eq(&echo, raw.len()));
+    let strm = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(raw)) });
+    let mut mp = multer::Multipart::new(strm, "b");
     let (mut got_file, mut got_model) = (Vec::new(), String::new());
     while let Some(f) = mp.next_field().await.unwrap() {
         match f.name() {
@@ -845,8 +826,10 @@ async fn companion_rewrites() {
     let del = Request::delete(del_u)
         .body(full_body(Bytes::new()))
         .unwrap();
-    let want_del = format!("/v1/audio/voices/alice?model={LIVE}&force=1");
-    assert_eq!(send(&ctx, del).await.1["uri"], want_del);
+    assert_eq!(
+        ok(&ctx, del).await["uri"],
+        format!("/v1/audio/voices/alice?model={LIVE}&force=1")
+    );
     let want_rt = format!("/v1/realtime?model={LIVE}&intent=transcription");
     for q in [
         format!("model={STT}&intent=transcription"),
@@ -854,67 +837,69 @@ async fn companion_rewrites() {
         format!("%6dodel={STT}&%69ntent=transcription"),
     ] {
         assert_eq!(
-            send(&ctx, ws_req(&format!("/v1/realtime?{q}"))).await.1["uri"],
+            ok(&ctx, ws_req(&format!("/v1/realtime?{q}"))).await["uri"],
             want_rt
         );
     }
 
-    // Companion-aware engine preserves companion IDs without rewrite.
-    let mut aware = live_up("live-a", LIVE, &addr);
-    aware.model_card.as_mut().unwrap()["companion_models"] = json!([LLM, STT, TTS]);
-    let ctx_a = route_ctx(vec![aware], None, true);
-    let (st, echo) = send(&ctx_a, post_m("/v1/chat/completions", LLM)).await;
-    assert_eq!((st, body_model(&echo)), (StatusCode::OK, json!(LLM)));
-    let (st, echo) = send(
+    // Companion-aware engine preserves companion IDs. Query-selected POST replays on failover.
+    let aware = |id: &str, a: &str| {
+        let mut u = live_up(id, LIVE, a);
+        u.model_card.as_mut().unwrap()["companion_models"] = json!([LLM, STT, TTS]);
+        u
+    };
+    let ctx_a = route_ctx(vec![aware("live-a", &addr)], None, true);
+    assert_eq!(
+        body_model(&ok(&ctx_a, post_m("/v1/chat/completions", LLM)).await),
+        LLM
+    );
+    let mpe = ok(
         &ctx_a,
         mp_req("/v1/audio/transcriptions", b"WAV", Some(STT)),
     )
     .await;
-    assert!(st == StatusCode::OK && echo["body"].as_str().unwrap().contains(STT));
-    let (st, echo) = send(&ctx_a, ws_req(&format!("/v1/realtime?model={STT}"))).await;
-    assert_eq!(st, StatusCode::OK);
+    assert!(mpe["body"].as_str().unwrap().contains(STT));
+    let rte = ok(&ctx_a, ws_req(&format!("/v1/realtime?model={STT}"))).await;
     assert_eq!(
-        echo["uri"],
+        rte["uri"],
         format!("/v1/realtime?model={STT}&intent=transcription")
     );
-    let no_m = json_req("/v1/chat/completions", json!({"messages": []}));
-    assert_eq!(send(&ctx_a, no_m).await.0, StatusCode::OK);
-
-    // Query-selected POST rewrites body and replays across failover.
-    let (fail_addr, fail_srv) = spawn_echo("503").await;
-    let r0 = live_up("live-0", LIVE, &fail_addr);
-    let r1 = live_up("live-1", LIVE, &addr);
-    r1.in_flight.store(1, SeqCst);
-    let ctx_f = route_ctx(vec![r0, r1], None, true);
-    let (st, echo) = send(
-        &ctx_f,
-        post_m(&format!("/v1/chat/completions?model={LLM}"), LLM),
+    ok(
+        &ctx_a,
+        json_req("/v1/chat/completions", json!({"messages": []})),
     )
     .await;
-    assert_eq!((st, body_model(&echo)), (StatusCode::OK, json!(LIVE)));
-    assert_eq!(echo["uri"], format!("/v1/chat/completions?model={LIVE}"));
-    let q_mp = format!("/v1/audio/transcriptions?model={STT}");
-    let (st, echo) = send(&ctx_f, mp_req(&q_mp, b"WAV", Some(STT))).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        echo["uri"],
-        format!("/v1/audio/transcriptions?model={LIVE}")
+    let failover = |u0: Upstream, u1: Upstream| {
+        u1.in_flight.store(1, SeqCst);
+        route_ctx(vec![u0, u1], None, true)
+    };
+    let ctx_f = failover(
+        live_up("live-0", LIVE, &fail_addr),
+        live_up("live-1", LIVE, &addr),
     );
-    assert!(echo["body"].as_str().unwrap().contains(LIVE));
+    let u = format!("/v1/chat/completions?model={LLM}");
+    let e = ok(&ctx_f, post_m(&u, LLM)).await;
+    assert!(body_model(&e) == LIVE && e["uri"] == format!("/v1/chat/completions?model={LIVE}"));
+    let u = format!("/v1/audio/transcriptions?model={STT}");
+    let e = ok(&ctx_f, mp_req(&u, b"WAV", Some(STT))).await;
+    assert!(e["uri"] == format!("/v1/audio/transcriptions?model={LIVE}"));
+    assert!(e["body"].as_str().unwrap().contains(LIVE));
+    let ctx_af = failover(aware("live-a0", &fail_addr), aware("live-a1", &addr));
+    let u = format!("/v1/chat/completions?model={LLM}");
+    let e = ok(&ctx_af, post_m(&u, LLM)).await;
+    assert!(body_model(&e) == LLM && e["uri"] == u);
 
-    // Real WebSocket upgrade rewrites URI and bridges frames.
-    let px_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // RFC 6455 WebSocket upgrade rewrites URI and bridges frames.
+    let (px_l, px_ctx) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), ctx.clone());
     let px_addr = px_l.local_addr().unwrap();
-    let px_ctx = ctx.clone();
     let px_srv = tokio::spawn(async move {
         let (s, peer) = px_l.accept().await.unwrap();
         let svc = service_fn(move |req: Request<Incoming>| {
             let c = px_ctx.clone();
             async move { Ok::<_, Infallible>(handle_request(c, peer, req.map(BodyExt::boxed)).await) }
         });
-        let _ = auto::Builder::new(TokioExecutor::new())
-            .serve_connection_with_upgrades(TokioIo::new(s), svc)
-            .await;
+        let b = auto::Builder::new(TokioExecutor::new());
+        let _ = b.serve_connection_with_upgrades(TokioIo::new(s), svc).await;
     });
     let tcp = TokioIo::new(TcpStream::connect(px_addr).await.unwrap());
     let (mut tx, conn) = hyper::client::conn::http1::handshake(tcp).await.unwrap();
@@ -922,15 +907,36 @@ async fn companion_rewrites() {
         let _ = conn.with_upgrades().await;
     });
     let mut up = ws_req(&format!("/v1/realtime?model={STT}"));
-    up.headers_mut()
-        .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+    for (k, v) in [
+        ("connection", "Upgrade"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+    ] {
+        up.headers_mut()
+            .insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+    }
     let mut resp = tx.send_request(up).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let acc = resp
+        .headers()
+        .get(SEC_WEBSOCKET_ACCEPT)
+        .and_then(|v| v.to_str().ok());
+    assert!(
+        resp.status() == StatusCode::SWITCHING_PROTOCOLS
+            && acc == Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    );
     let mut io = TokioIo::new(hyper::upgrade::on(&mut resp).await.unwrap());
-    io.write_all(b"ping").await.unwrap();
+    let m = [0x37u8, 0xfa, 0x21, 0x3d];
+    let masked = b"ping".iter().enumerate().map(|(i, b)| b ^ m[i % 4]);
+    let frame: Vec<u8> = [0x81, 0x84, m[0], m[1], m[2], m[3]]
+        .into_iter()
+        .chain(masked)
+        .collect();
+    io.write_all(&frame).await.unwrap();
     let mut got = Vec::new();
     io.read_to_end(&mut got).await.unwrap();
-    assert_eq!(String::from_utf8(got).unwrap(), format!("{want_rt}ping"));
+    let want_ws = format!("{want_rt}ping");
+    assert!(got.len() >= 2 && got[0] == 0x81 && got[1] as usize == got.len() - 2);
+    assert_eq!(&got[2..], want_ws.as_bytes());
     for h in [srv, fail_srv, px_srv] {
         h.abort();
     }
