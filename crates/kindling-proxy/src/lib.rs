@@ -38,6 +38,7 @@ use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 mod routing;
+pub use routing::ModelCapabilities;
 use routing::*;
 mod forwarding;
 use forwarding::*;
@@ -575,6 +576,7 @@ async fn handle_non_status_request(
             .collect();
         if !is_forwarded && let Some(router) = ctx.route.router().await {
             for route in router.routes {
+                let caps = ModelCapabilities::from_route(&route);
                 let mut card = json!({
                     "id": route.model,
                     "object": "model",
@@ -582,11 +584,8 @@ async fn handle_non_status_request(
                     "kindling_machine": route.machine_id,
                     "kindling_workload": route.workload,
                 });
-                if route.workload == "live" {
-                    card["transcribe"] = Value::Bool(true);
-                    if route.speech {
-                        card["speech"] = Value::Bool(true);
-                    }
+                if let Some(obj) = card.as_object_mut() {
+                    caps.annotate_card(&route.workload, obj);
                 }
                 data.push(card);
             }
