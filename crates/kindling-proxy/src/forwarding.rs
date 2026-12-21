@@ -649,19 +649,28 @@ impl Drop for MetricsTrackingBody {
 }
 
 pub(super) fn endpoint_card(ep: Upstream) -> Value {
+    let is_live = ep.workload == "live";
     if let Some(mut card) = ep.model_card {
         if let Some(obj) = card.as_object_mut() {
             obj.insert("id".to_string(), Value::String(ep.model_name));
             obj.insert("kindling_workload".to_string(), Value::String(ep.workload));
+            if is_live {
+                obj.entry("transcribe".to_string())
+                    .or_insert(Value::Bool(true));
+            }
         }
         return card;
     }
-    json!({
+    let mut card = json!({
         "id": ep.model_name,
         "object": "model",
         "owned_by": "kindling",
         "kindling_workload": ep.workload,
-    })
+    });
+    if is_live {
+        card["transcribe"] = Value::Bool(true);
+    }
+    card
 }
 
 pub(super) fn cors_preflight_response(origin: &str) -> Response<ProxyBody> {

@@ -543,12 +543,18 @@ pub struct RouterSpec {
     pub routes: Vec<RouterRoute>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterRoute {
     pub model: String,
     pub workload: String,
     #[serde(default)]
     pub realtime: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub speech: bool,
     pub addr: String,
     pub machine_id: String,
 }

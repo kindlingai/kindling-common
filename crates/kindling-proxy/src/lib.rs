@@ -575,13 +575,20 @@ async fn handle_non_status_request(
             .collect();
         if !is_forwarded && let Some(router) = ctx.route.router().await {
             for route in router.routes {
-                data.push(json!({
+                let mut card = json!({
                     "id": route.model,
                     "object": "model",
                     "owned_by": "kindling",
                     "kindling_machine": route.machine_id,
                     "kindling_workload": route.workload,
-                }));
+                });
+                if route.workload == "live" {
+                    card["transcribe"] = Value::Bool(true);
+                    if route.speech {
+                        card["speech"] = Value::Bool(true);
+                    }
+                }
+                data.push(card);
             }
         }
         return json_response(StatusCode::OK, &json!({"object": "list", "data": data}));
@@ -641,11 +648,10 @@ async fn handle_non_status_request(
     let (router_key, remote_routes): (Option<String>, Vec<RouterRoute>) = if is_forwarded {
         (None, Vec::new())
     } else if let Some(router) = ctx.route.router().await {
-        // Remote models answer chat. Their speech support is unadvertised.
         let matched: Vec<RouterRoute> = router
             .routes
             .into_iter()
-            .filter(|r| r.workload == workload || (r.workload == "live" && workload == "llm"))
+            .filter(|r| remote_serves_workload(r, &workload))
             .collect();
         (Some(router.key), matched)
     } else {

@@ -185,6 +185,88 @@ fn sse_content_type_detection() {
     }
 }
 
+#[tokio::test]
+async fn live_routes() {
+    let mut live_voice = ep("live-0", "voice", 0);
+    live_voice.workload = "live".into();
+    live_voice.model_card = Some(json!({"realtime": true, "conversation": true, "speech": true}));
+    let mut live_text = ep("live-1", "quiet", 0);
+    live_text.workload = "live".into();
+    live_text.model_card = Some(json!({"realtime": true, "conversation": true}));
+    let mut file_asr = ep("asr-0", "whisper", 0);
+    file_asr.workload = "transcribe".into();
+
+    assert!(serves_route(&live_voice, "llm", "/v1/chat/completions"));
+    assert!(serves_route(
+        &live_voice,
+        "transcribe",
+        "/v1/audio/transcriptions"
+    ));
+    assert!(serves_route(&live_voice, "speech", "/v1/audio/speech"));
+    assert!(!serves_route(
+        &live_voice,
+        "image",
+        "/v1/images/generations"
+    ));
+    assert!(serves_route(
+        &live_text,
+        "transcribe",
+        "/v1/audio/transcriptions"
+    ));
+    assert!(!serves_route(&live_text, "speech", "/v1/audio/speech"));
+
+    let card = endpoint_card(live_voice.clone());
+    assert_eq!(
+        (&card["id"], &card["transcribe"], &card["speech"]),
+        (&json!("voice"), &json!(true), &json!(true))
+    );
+
+    // Unlabeled transcription prefers file models. Named requests pick live.
+    let h = UpstreamHealth::default();
+    let both = [file_asr, live_voice.clone()];
+    let multipart = |body: &'static [u8]| {
+        Request::post("/v1/audio/transcriptions")
+            .header(CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(full_body(Bytes::from_static(body)))
+            .unwrap()
+    };
+    let no_model = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nwav\r\n--b--\r\n";
+    let named_live = b"--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nvoice\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nwav\r\n--b--\r\n";
+    assert_eq!(
+        selected(&both, &h, "/v1/audio/transcriptions", multipart(no_model)).await,
+        "asr-0"
+    );
+    assert_eq!(
+        selected(&both, &h, "/v1/audio/transcriptions", multipart(named_live)).await,
+        "live-0"
+    );
+    assert_eq!(
+        selected(
+            &[live_voice],
+            &h,
+            "/v1/audio/transcriptions",
+            multipart(no_model)
+        )
+        .await,
+        "live-0"
+    );
+
+    // Remote live routes serve chat, transcription, and advertised speech.
+    let route = |speech: bool| RouterRoute {
+        model: "voice".into(),
+        workload: "live".into(),
+        realtime: false,
+        speech,
+        addr: "10.0.0.2:8080".into(),
+        machine_id: "m2".into(),
+    };
+    assert!(remote_serves_workload(&route(true), "llm"));
+    assert!(remote_serves_workload(&route(true), "transcribe"));
+    assert!(remote_serves_workload(&route(true), "speech"));
+    assert!(!remote_serves_workload(&route(false), "speech"));
+    assert!(remote_serves_workload(&route(false), "transcribe"));
+}
+
 pub fn chat_pairs() -> Vec<(&'static str, [Request<ProxyBody>; 2])> {
     vec![
         (

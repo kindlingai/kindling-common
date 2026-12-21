@@ -37,15 +37,26 @@ fn conversation_capable(ep: &Upstream) -> bool {
     }
 }
 
-/// Live models answer chat, plus speech if their card says.
+/// Live models answer chat, transcription, and card-advertised speech.
 pub(super) fn serves_route(ep: &Upstream, workload: &str, route_pattern: &str) -> bool {
     // Streaming diarizing transcribers also answer `/v1/diarize`.
     ep.workload == workload
         || (route_pattern == "/v1/diarize" && serves_diarize(ep))
         || (ep.workload == "live"
             && match workload {
-                "llm" => true,
+                "llm" | "transcribe" => true,
                 "speech" => card_flag(ep, "speech"),
+                _ => false,
+            })
+}
+
+/// Remote live models answer chat, transcription, and advertised speech.
+pub(super) fn remote_serves_workload(route: &RouterRoute, workload: &str) -> bool {
+    route.workload == workload
+        || (route.workload == "live"
+            && match workload {
+                "llm" | "transcribe" => true,
+                "speech" => route.speech,
                 _ => false,
             })
 }
