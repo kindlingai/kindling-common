@@ -1,12 +1,13 @@
 use super::*;
 
-pub(super) fn local_target(ep: &Upstream) -> Target {
+pub(super) fn local_target(ep: &LocalEndpoint) -> Target {
     Target {
-        authority: ep.authority.clone(),
-        bearer: ep.bearer.clone(),
-        instance_id: Some(ep.instance_id.clone()),
-        in_flight: Some(Arc::clone(&ep.in_flight)),
-        meter: ep.meter,
+        authority: ep.upstream.authority.clone(),
+        bearer: ep.upstream.bearer.clone(),
+        instance_id: Some(ep.upstream.instance_id.clone()),
+        in_flight: Some(Arc::clone(&ep.upstream.in_flight)),
+        meter: ep.upstream.meter,
+        rewrite_model: ep.rewrite_model.clone(),
     }
 }
 
@@ -161,27 +162,31 @@ fn is_safe_advertised_route(route: &str) -> bool {
 
 /// Healthy replica for `model` or the sole one, sticky-aware.
 pub(super) fn resolve_local<'a>(
-    candidates: &'a [Upstream],
+    candidates: &'a [LocalEndpoint],
     model: Option<&str>,
     health: &UpstreamHealth,
     affinity_key: Option<&str>,
     now: Instant,
-) -> Option<&'a Upstream> {
-    let first = candidates.first()?;
+) -> Option<&'a LocalEndpoint> {
     match model {
         Some(m) => pick_upstream_with_health(candidates, m, health, &[], affinity_key, now),
-        // No model: only if all share one name.
-        None if candidates.iter().all(|c| c.model_name == first.model_name) => {
-            pick_upstream_with_health(
-                candidates,
-                &first.model_name,
-                health,
-                &[],
-                affinity_key,
-                now,
-            )
+        // No model: only if primary upstreams share one name.
+        None => {
+            let mut primaries = candidates.iter().filter(|c| !c.is_companion());
+            let first = primaries.next()?;
+            if primaries.all(|c| c.upstream.model_name == first.upstream.model_name) {
+                pick_upstream_with_health(
+                    candidates,
+                    &first.upstream.model_name,
+                    health,
+                    &[],
+                    affinity_key,
+                    now,
+                )
+            } else {
+                None
+            }
         }
-        None => None,
     }
 }
 
@@ -199,46 +204,48 @@ fn rendezvous_score(affinity_key: &str, instance_id: &str) -> u64 {
 
 /// Rendezvous or least-loaded healthy replica, else the soonest to recover.
 pub(super) fn pick_upstream_with_health<'a>(
-    candidates: &'a [Upstream],
+    candidates: &'a [LocalEndpoint],
     model: &str,
     health: &UpstreamHealth,
     excluded: &[String],
     affinity_key: Option<&str>,
     now: Instant,
-) -> Option<&'a Upstream> {
-    let eligible: Vec<&Upstream> = candidates
+) -> Option<&'a LocalEndpoint> {
+    let eligible: Vec<&LocalEndpoint> = candidates
         .iter()
-        .filter(|u| u.model_name == model && !excluded.iter().any(|e| e == &u.instance_id))
+        .filter(|u| {
+            u.upstream.model_name == model && !excluded.iter().any(|e| e == &u.upstream.instance_id)
+        })
         .collect();
     if eligible.is_empty() {
         return None;
     }
 
-    let mut healthy: Vec<&Upstream> = eligible
+    let mut healthy: Vec<&LocalEndpoint> = eligible
         .iter()
         .copied()
-        .filter(|u| health.is_healthy(&u.instance_id, now))
+        .filter(|u| health.is_healthy(&u.upstream.instance_id, now))
         .collect();
     if !healthy.is_empty() {
         // Sticky: rendezvous with bounded load, else least in-flight.
         if healthy.len() > 1
-            && healthy.iter().any(|u| u.sticky)
+            && healthy.iter().any(|u| u.upstream.sticky)
             && let Some(key) = affinity_key
         {
             let min_in_flight = healthy
                 .iter()
-                .map(|u| u.in_flight.load(Ordering::SeqCst))
+                .map(|u| u.upstream.in_flight.load(Ordering::SeqCst))
                 .min()?;
             let max_allowed = min_in_flight.saturating_add(STICKY_OVERLOAD_SKEW);
             healthy.sort_by(|a, b| {
-                rendezvous_score(key, &b.instance_id)
-                    .cmp(&rendezvous_score(key, &a.instance_id))
-                    .then_with(|| a.instance_id.cmp(&b.instance_id))
+                rendezvous_score(key, &b.upstream.instance_id)
+                    .cmp(&rendezvous_score(key, &a.upstream.instance_id))
+                    .then_with(|| a.upstream.instance_id.cmp(&b.upstream.instance_id))
             });
             if let Some(chosen) = healthy
                 .iter()
                 .copied()
-                .find(|u| u.in_flight.load(Ordering::SeqCst) <= max_allowed)
+                .find(|u| u.upstream.in_flight.load(Ordering::SeqCst) <= max_allowed)
             {
                 return Some(chosen);
             }
@@ -250,13 +257,13 @@ pub(super) fn pick_upstream_with_health<'a>(
     // All cooling down: fail open to the soonest to recover.
     let earliest = eligible
         .iter()
-        .filter_map(|u| health.cooldown_until(&u.instance_id))
+        .filter_map(|u| health.cooldown_until(&u.upstream.instance_id))
         .min();
-    let soonest: Vec<&Upstream> = match earliest {
+    let soonest: Vec<&LocalEndpoint> = match earliest {
         Some(ts) => eligible
             .iter()
             .copied()
-            .filter(|u| health.cooldown_until(&u.instance_id) == Some(ts))
+            .filter(|u| health.cooldown_until(&u.upstream.instance_id) == Some(ts))
             .collect(),
         None => eligible,
     };
@@ -435,15 +442,15 @@ fn extract_prompt_prefix_fingerprint(route_pattern: &str, body: &Value) -> Optio
     }
 }
 
-fn pick_least_in_flight<'a>(pool: &[&'a Upstream]) -> Option<&'a Upstream> {
+fn pick_least_in_flight<'a>(pool: &[&'a LocalEndpoint]) -> Option<&'a LocalEndpoint> {
     let least = pool
         .iter()
-        .map(|u| u.in_flight.load(Ordering::SeqCst))
+        .map(|u| u.upstream.in_flight.load(Ordering::SeqCst))
         .min()?;
-    let tied: Vec<&Upstream> = pool
+    let tied: Vec<&LocalEndpoint> = pool
         .iter()
         .copied()
-        .filter(|u| u.in_flight.load(Ordering::SeqCst) == least)
+        .filter(|u| u.upstream.in_flight.load(Ordering::SeqCst) == least)
         .collect();
     tied.choose(&mut rand::rng()).copied()
 }
@@ -475,16 +482,35 @@ pub(super) async fn handle_realtime_request(
 
     // 2. Pick a local endpoint. Conversations never get transcript-only models.
     let query = req.uri().query().unwrap_or("");
-    let model = query_param(query, "model");
-    let intent = query_param(query, "intent");
+    let models = query_params(query, "model");
+    let intents = query_params(query, "intent");
+    if models.len() > 1 || intents.len() > 1 {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "duplicate model or intent query parameter"}),
+        );
+    }
+    let model = models.into_iter().next().filter(|s| !s.is_empty());
+    let intent = intents.into_iter().next();
+    if let Some(ref val) = intent
+        && !matches!(val.as_str(), "transcription" | "conversation")
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "unsupported realtime intent"}),
+        );
+    }
     let conversation = intent.as_deref() == Some("conversation");
-    let candidates: Vec<Upstream> = ctx
-        .route
-        .endpoints()
-        .await
+    let router = if req.headers().contains_key(HEADER_FORWARDED) {
+        None
+    } else {
+        ctx.route.router().await
+    };
+    let remote = router.as_ref().map(|r| r.routes.as_slice()).unwrap_or(&[]);
+    let candidates: Vec<LocalEndpoint> = effective_endpoints(ctx.route.endpoints().await, remote)
         .into_iter()
         .filter(|ep| {
-            let caps = ModelCapabilities::from_upstream(ep);
+            let caps = ModelCapabilities::from_upstream(&ep.upstream);
             caps.realtime && (!conversation || caps.conversation)
         })
         .collect();
@@ -498,10 +524,12 @@ pub(super) async fn handle_realtime_request(
         return json_response(StatusCode::SERVICE_UNAVAILABLE, &json!({ "error": error }));
     }
 
-    // Without a model, prefer transcript-only models, the older default.
-    let transcript_only: Vec<Upstream> = candidates
+    // Without a model, prefer dedicated transcript-only models.
+    let transcript_only: Vec<LocalEndpoint> = candidates
         .iter()
-        .filter(|ep| !ModelCapabilities::from_upstream(ep).conversation)
+        .filter(|ep| {
+            !ep.is_companion() && !ModelCapabilities::from_upstream(&ep.upstream).conversation
+        })
         .cloned()
         .collect();
     let pool = if model.is_none()
@@ -513,7 +541,7 @@ pub(super) async fn handle_realtime_request(
         &candidates
     };
     let affinity_key = extract_affinity_key("/v1/realtime", req.headers(), None);
-    let Some(chosen) = resolve_local(
+    let Some(chosen_ep) = resolve_local(
         pool,
         model.as_deref(),
         &ctx.health,
@@ -523,16 +551,22 @@ pub(super) async fn handle_realtime_request(
     .cloned() else {
         return model_not_found_response(pool, &[]);
     };
+    let force_transcription = chosen_ep.is_companion()
+        && !ModelCapabilities::from_upstream(&chosen_ep.upstream).conversation;
+    let rewrite_model = chosen_ep.rewrite_model;
+    let chosen = chosen_ep.upstream;
 
     // 3. Build upstream WebSocket upgrade request.
-    let path_and_query = req
+    let raw_pq = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/realtime");
+    let path_and_query =
+        rewrite_realtime_query(raw_pq, rewrite_model.as_deref(), force_transcription);
     // The engine routes origin-form targets on this direct connection.
     let rewritten_protocols = rewrite_ws_protocols(req.headers());
-    let mut up_builder = Request::builder().method(Method::GET).uri(path_and_query);
+    let mut up_builder = Request::builder().method(Method::GET).uri(&path_and_query);
     if let Some(headers) = up_builder.headers_mut() {
         for (name, val) in req.headers() {
             let lower = name.as_str();

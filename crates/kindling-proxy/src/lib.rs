@@ -3,8 +3,9 @@ use futures_util::future::BoxFuture;
 use futures_util::stream;
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderMap, HeaderName,
-    HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL, UPGRADE, VARY,
+    ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+    HeaderMap, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL,
+    UPGRADE, VARY,
 };
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -37,6 +38,8 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+mod companion;
+use companion::*;
 mod routing;
 pub use routing::ModelCapabilities;
 use routing::*;
@@ -487,6 +490,8 @@ struct Target {
     instance_id: Option<String>,
     in_flight: Option<Arc<AtomicUsize>>,
     meter: bool,
+    /// Target model name when rewriting a companion alias.
+    rewrite_model: Option<String>,
 }
 
 pub async fn handle_request(
@@ -564,19 +569,25 @@ async fn handle_non_status_request(
 
     // 4. Model discovery from local instances and remote routes.
     if path == "/v1/models" && method == Method::GET {
-        // Replicas of one model are listed once.
+        let router = if is_forwarded {
+            None
+        } else {
+            ctx.route.router().await
+        };
+        let remote = router.as_ref().map(|r| r.routes.as_slice()).unwrap_or(&[]);
+        // Replicas and colliding local/remote entries are listed once.
         let mut seen = std::collections::HashSet::new();
-        let mut data: Vec<Value> = ctx
-            .route
-            .endpoints()
-            .await
+        let mut data: Vec<Value> = effective_endpoints(ctx.route.endpoints().await, remote)
             .into_iter()
-            .filter(|ep| seen.insert(ep.model_name.clone()))
-            .map(endpoint_card)
+            .filter(|ep| seen.insert(ep.upstream.model_name.clone()))
+            .map(|ep| endpoint_card(ep.upstream))
             .collect();
-        if !is_forwarded && let Some(router) = ctx.route.router().await {
-            data.extend(router.routes.iter().map(route_card));
-        }
+        data.extend(
+            remote
+                .iter()
+                .filter(|r| seen.insert(r.model.clone()))
+                .map(route_card),
+        );
         return json_response(StatusCode::OK, &json!({"object": "list", "data": data}));
     }
 
@@ -584,14 +595,20 @@ async fn handle_non_status_request(
         && method == Method::GET
     {
         let decoded = percent_decode(raw_id);
-        let endpoints = ctx.route.endpoints().await;
-        if let Some(ep) = endpoints.into_iter().find(|e| e.model_name == decoded) {
-            return json_response(StatusCode::OK, &endpoint_card(ep));
-        }
-        if !is_forwarded
-            && let Some(router) = ctx.route.router().await
-            && let Some(route) = router.routes.iter().find(|r| r.model == decoded)
+        let router = if is_forwarded {
+            None
+        } else {
+            ctx.route.router().await
+        };
+        let remote = router.as_ref().map(|r| r.routes.as_slice()).unwrap_or(&[]);
+        let endpoints = effective_endpoints(ctx.route.endpoints().await, remote);
+        if let Some(ep) = endpoints
+            .into_iter()
+            .find(|e| e.upstream.model_name == decoded)
         {
+            return json_response(StatusCode::OK, &endpoint_card(ep.upstream));
+        }
+        if let Some(route) = remote.iter().find(|r| r.model == decoded) {
             return json_response(StatusCode::OK, &route_card(route));
         }
         return json_response(StatusCode::NOT_FOUND, &json!({"error": "model not found"}));
@@ -609,13 +626,23 @@ async fn handle_non_status_request(
     }
 
     // 6. Workload endpoints plus routes engines advertise on `/v1/models`.
-    let all_endpoints = ctx.route.endpoints().await;
-    ctx.health.prune(&all_endpoints);
-    let (workload, route_pattern, local_candidates): (String, String, Vec<Upstream>) =
+    let raw_endpoints = ctx.route.endpoints().await;
+    ctx.health.prune(&raw_endpoints);
+    let router = if is_forwarded {
+        None
+    } else {
+        ctx.route.router().await
+    };
+    let all_remote = router.as_ref().map(|r| r.routes.as_slice()).unwrap_or(&[]);
+    let all_endpoints = effective_endpoints(raw_endpoints, all_remote);
+    let (workload, route_pattern, local_candidates): (String, String, Vec<LocalEndpoint>) =
         if let Some((w, pat)) = ctx.match_route(&path) {
             let candidates = all_endpoints
                 .into_iter()
-                .filter(|ep| serves_route(ep, &w, &pat) || advertised_route(ep, &path).is_some())
+                .filter(|ep| {
+                    serves_route(&ep.upstream, &w, &pat)
+                        || advertised_route(&ep.upstream, &path).is_some()
+                })
                 .collect();
             (w, pat, candidates)
         } else {
@@ -623,10 +650,10 @@ async fn handle_non_status_request(
             let mut matched_workload: Option<String> = None;
             let mut candidates = Vec::new();
             for ep in all_endpoints {
-                if let Some(pat) = advertised_route(&ep, &path) {
+                if let Some(pat) = advertised_route(&ep.upstream, &path) {
                     if matched_route.is_none() {
                         matched_route = Some(pat);
-                        matched_workload = Some(ep.workload.clone());
+                        matched_workload = Some(ep.upstream.workload.clone());
                     }
                     candidates.push(ep);
                 }
@@ -637,18 +664,17 @@ async fn handle_non_status_request(
             (w, pat, candidates)
         };
 
-    let (router_key, remote_routes): (Option<String>, Vec<RouterRoute>) = if is_forwarded {
-        (None, Vec::new())
-    } else if let Some(router) = ctx.route.router().await {
-        let matched: Vec<RouterRoute> = router
-            .routes
-            .into_iter()
-            .filter(|r| remote_serves_workload(r, &workload))
-            .collect();
-        (Some(router.key), matched)
-    } else {
-        (None, Vec::new())
-    };
+    let (router_key, remote_routes): (Option<String>, Vec<RouterRoute>) =
+        if let Some(router) = router {
+            let matched: Vec<RouterRoute> = router
+                .routes
+                .into_iter()
+                .filter(|r| remote_serves_workload(r, &workload))
+                .collect();
+            (Some(router.key), matched)
+        } else {
+            (None, Vec::new())
+        };
 
     if local_candidates.is_empty() && remote_routes.is_empty() {
         return json_response(
@@ -666,12 +692,12 @@ async fn handle_non_status_request(
         && parts
             .uri
             .query()
-            .and_then(|q| query_param(q, "model"))
-            .is_some();
+            .is_some_and(|q| !query_params(q, "model").is_empty());
     let sole = local_candidates.len() == 1
         && remote_routes.is_empty()
         && !voices_named
-        && !(voice_write && local_candidates[0].workload != "speech");
+        && !local_candidates[0].is_companion()
+        && !(voice_write && local_candidates[0].upstream.workload != "speech");
 
     let selected: SelectedTarget = if sole {
         let ep = &local_candidates[0];
@@ -682,7 +708,7 @@ async fn handle_non_status_request(
         };
         SelectedTarget {
             target: local_target(ep),
-            local_model: Some(ep.model_name.clone()),
+            local_model: Some(ep.upstream.model_name.clone()),
             affinity_key: None,
             body,
         }
@@ -725,10 +751,24 @@ impl ForwardBody {
         matches!(self, Self::Buffered(_))
     }
 
-    fn take_body(&mut self) -> Option<ProxyBody> {
+    async fn take_for_target(
+        &mut self,
+        parts: &http::request::Parts,
+        rewrite_model: Option<&str>,
+    ) -> Option<(ProxyBody, Option<usize>)> {
         match self {
-            Self::Buffered(bytes) => Some(full_body(bytes.clone())),
-            Self::Streaming(opt) => opt.take(),
+            Self::Buffered(bytes) => {
+                if let Some(target_model) = rewrite_model
+                    && !bytes.is_empty()
+                    && let Some(rewritten) =
+                        rewrite_body_model(&parts.headers, bytes, target_model).await
+                {
+                    let len = rewritten.len();
+                    return Some((full_body(rewritten), Some(len)));
+                }
+                Some((full_body(bytes.clone()), None))
+            }
+            Self::Streaming(opt) => opt.take().map(|b| (b, None)),
         }
     }
 }
