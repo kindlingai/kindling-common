@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/kindlingai/kindling-common/compare/v0.1.4...v0.1.5) (2026-12-23)
+
+
+### Features
+
+* **core:** read and write recipes as JSON ([#12](https://github.com/kindlingai/kindling-common/issues/12)) ([42d4ec3](https://github.com/kindlingai/kindling-common/commit/42d4ec31c7785e8e66ae3ac4cf42e8a80a42bf3c))
+
 ## [0.1.4](https://github.com/kindlingai/kindling-common/compare/v0.1.3...v0.1.4) (2026-12-22)
 
 
