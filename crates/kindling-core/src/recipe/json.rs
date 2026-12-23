@@ -33,7 +33,7 @@ pub fn recipe_file_name(text: &str) -> &'static str {
     }
 }
 
-/// The recipe and `--profile` to run. JSON takes no profile.
+/// The recipe and `--profile` to run, picked by engine version.
 pub fn pick_recipe<'a>(
     toml: &'a str,
     json: Option<&'a str>,
