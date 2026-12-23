@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "nix",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-donate"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-proxy"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "futures-util",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-release"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "kindling-tunnel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "futures-util",
