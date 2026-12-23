@@ -433,29 +433,6 @@ pub fn notes_text(notes: &[serde_json::Value]) -> String {
     }
 }
 
-/// Flat resolved v2 TOML omits nulls like the engine.
-pub fn v2_recipe_toml(recipe: &serde_json::Value) -> Result<String> {
-    use serde_json::Value;
-    fn drop_nulls(v: &Value) -> Option<Value> {
-        match v {
-            Value::Null => None,
-            Value::Array(items) => {
-                Some(Value::Array(items.iter().filter_map(drop_nulls).collect()))
-            }
-            Value::Object(map) => Some(Value::Object(
-                map.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), drop_nulls(v)?)))
-                    .collect(),
-            )),
-            other => Some(other.clone()),
-        }
-    }
-    let table = drop_nulls(recipe)
-        .filter(Value::is_object)
-        .context("the engine's resolved recipe is empty")?;
-    toml::to_string(&table).context("the engine's resolved recipe is not valid TOML")
-}
-
 #[cfg(unix)]
 pub fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
     let stat = nix::sys::statvfs::statvfs(path).ok()?;

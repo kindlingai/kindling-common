@@ -65,6 +65,9 @@ pub struct SyncRequest {
     pub download_inventory: Option<DownloadInventory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tune: Option<TuneReport>,
+    /// Whether this daemon reads `recipe_json` in desired state.
+    #[serde(default)]
+    pub recipe_json: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -400,7 +403,11 @@ pub struct DesiredTuneJob {
     pub revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(default)]
     pub recipe_toml: String,
+    /// `model.json` text for the same recipe: see [`crate::recipe::pick_recipe`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knobs: Option<InstanceKnobs>,
     pub preset: String,
@@ -649,7 +656,11 @@ pub struct DesiredInstance {
     pub profile: Option<String>,
     #[serde(default)]
     pub gated: bool,
+    #[serde(default)]
     pub recipe_toml: String,
+    /// `model.json` text for the same recipe: see [`crate::recipe::pick_recipe`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_json: Option<String>,
     pub budget_bytes: u64,
     #[serde(default, deserialize_with = "deserialize_nullable_u64")]
     pub disk_bytes: u64,
