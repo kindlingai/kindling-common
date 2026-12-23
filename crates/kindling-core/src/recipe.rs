@@ -741,7 +741,9 @@ fn validate_weights_table(
     })
 }
 
+mod json;
 mod tables;
+pub use json::*;
 pub use tables::*;
 
 pub fn validate_knobs(knobs: &InstanceKnobs) -> Result<(), RecipeError> {

@@ -576,10 +576,10 @@ fn validate_profiles_table(
     Ok(default_served_model_name)
 }
 
-/// Validates against the installed engine's keys ([`RecipeKeys::current`]).
-pub fn validate_recipe(toml_text: &str) -> Result<ValidatedRecipe, RecipeError> {
+/// Validates TOML or JSON with the engine's keys ([`RecipeKeys::current`]).
+pub fn validate_recipe(text: &str) -> Result<ValidatedRecipe, RecipeError> {
     let keys = RecipeKeys::current();
-    validate_recipe_with_keys(toml_text, &keys).map_err(|mut err| {
+    validate_recipe_with_keys(text, &keys).map_err(|mut err| {
         if keys.serve.is_empty() && err.message.starts_with("disallowed") {
             err.message.push_str(
                 " (no tesserax engine to ask which keys are allowed; run `kindling system components install tesserax`)",
@@ -591,19 +591,18 @@ pub fn validate_recipe(toml_text: &str) -> Result<ValidatedRecipe, RecipeError> 
 
 /// Validates a recipe against `keys`.
 fn validate_recipe_with_keys(
-    toml_text: &str,
+    text: &str,
     keys: &RecipeKeys,
 ) -> Result<ValidatedRecipe, RecipeError> {
-    if toml_text.len() > MAX_RECIPE_BYTES {
+    if text.len() > MAX_RECIPE_BYTES {
         return Err(RecipeError::new(format!(
             "recipe exceeds maximum size of {} bytes (got {} bytes)",
             MAX_RECIPE_BYTES,
-            toml_text.len()
+            text.len()
         )));
     }
 
-    let table: toml::Table =
-        toml::from_str(toml_text).map_err(|e| RecipeError::new(format!("invalid TOML: {e}")))?;
+    let table = parse_recipe(text)?;
 
     for key in table.keys() {
         if !ALLOWED_TOP_LEVEL.contains(&key.as_str()) {

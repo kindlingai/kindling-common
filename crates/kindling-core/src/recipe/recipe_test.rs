@@ -138,6 +138,59 @@ fn weights_revision_magnets() {
 }
 
 #[test]
+fn json_recipe_matches_toml() {
+    let toml = format!(
+        "name = \"My_Model\"\nabout = \"x\"\n[weights]\nhf = \"{BASE_HF}\"\n\
+         [lower]\nshape = [[\"a:b\", 2]]\n[config.\"generation_config.json\"]\ntop_p = 0.9\n"
+    );
+    let flat = serde_json::to_value(parse_recipe(&toml).unwrap()).unwrap();
+    let json = model_json(&flat, "llm", "k4").unwrap();
+    let mut want = parse_recipe(&toml).unwrap();
+    want.insert("name".into(), "my-model".into());
+    let serve = toml::Table::from_iter([("served_model_name".into(), "My_Model".into())]);
+    want.insert("serve".into(), serve.into());
+    assert_eq!(parse_recipe(&json).unwrap(), want);
+    assert_eq!(validate_recipe(&json).unwrap().repos, ["org/base"]);
+
+    let doc = |base: &str, variants: &str| {
+        format!(
+            "{{\"schema\":\"2.0.1\",\"kind\":\"model\",\"model\":{{\"id\":\"m\"}},\
+             \"base\":{base},\"variants\":[{variants}]}}"
+        )
+    };
+    let hf = format!("{{\"name\":\"v\",\"weights\":{{\"hf\":\"{BASE_HF}\",\"file\":null}}}}");
+    let merged = parse_recipe(&doc("{\"weights\":{\"file\":\"a\",\"width\":2}}", &hf)).unwrap();
+    assert_eq!(merged["weights"]["width"].as_integer(), Some(2));
+    assert!(merged["weights"].get("file").is_none());
+
+    for (base, variants) in [
+        ("{}", format!("{hf},{hf}")),
+        ("{}", String::new()),
+        ("{\"script\":\"x.js\"}", hf.clone()),
+        ("{\"module\":\"m\"}", hf.clone()),
+        (
+            "{\"serve\":{\"kv_cache_tokens\":4096,\"slots\":1}}",
+            hf.clone(),
+        ),
+        ("{\"weights\":{\"path\":\"/etc\"}}", hf.clone()),
+    ] {
+        assert!(
+            validate_recipe(&doc(base, &variants)).is_err(),
+            "{base} {variants}"
+        );
+    }
+}
+
+#[test]
+fn json_engine_gate() {
+    let pick = |toml, json, engine| pick_recipe(toml, json, Some("fast"), engine);
+    assert_eq!(pick("t", Some("{}"), "0.8.20"), ("{}", None));
+    assert_eq!(pick("t", Some("{}"), "0.8.19"), ("t", Some("fast")));
+    assert_eq!(pick("t", None, "0.8.20"), ("t", Some("fast")));
+    assert_eq!(pick("", Some("{}"), "0.8.19"), ("{}", None));
+}
+
+#[test]
 fn magnet_and_engine_gate() {
     let v2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let v1 = "0123456789abcdef0123456789abcdef01234567";
