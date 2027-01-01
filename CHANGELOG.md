@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/kindlingai/kindling-common/compare/v0.1.5...v0.1.6) (2027-01-01)
+
+
+### Bug Fixes
+
+* **core:** allow tp&lt;n&gt;+&lt;m&gt; in serve.moe validation ([#14](https://github.com/kindlingai/kindling-common/issues/14)) ([a401471](https://github.com/kindlingai/kindling-common/commit/a4014711d4334d23422ea54b55dcdf60993f9b92))
+
 ## [0.1.5](https://github.com/kindlingai/kindling-common/compare/v0.1.4...v0.1.5) (2026-12-23)
 
 
