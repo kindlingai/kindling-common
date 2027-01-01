@@ -448,23 +448,26 @@ pub fn is_valid_model_name(name: &str) -> bool {
     is_hf_segment(name)
 }
 
-/// Checks `^(ep|tp|ep\+[1-9][0-9]*|tp[1-9][0-9]*)$`.
+fn is_pos_int(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    matches!(bytes.next(), Some(b'1'..=b'9')) && bytes.all(|b| b.is_ascii_digit())
+}
+
+/// Checks `^(ep|tp|ep\+[1-9][0-9]*|tp[1-9][0-9]*(\+[1-9][0-9]*)?)$`.
 fn is_valid_moe(val: &str) -> bool {
     if val == "ep" || val == "tp" {
         return true;
     }
-    let digits = if let Some(rest) = val.strip_prefix("ep+") {
-        rest
-    } else if let Some(rest) = val.strip_prefix("tp") {
-        rest
-    } else {
-        return false;
-    };
-    let mut bytes = digits.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    matches!(first, b'1'..=b'9') && bytes.all(|b| b.is_ascii_digit())
+    if let Some(rest) = val.strip_prefix("ep+") {
+        return is_pos_int(rest);
+    }
+    if let Some(rest) = val.strip_prefix("tp") {
+        return match rest.split_once('+') {
+            Some((n, m)) => is_pos_int(n) && is_pos_int(m),
+            None => is_pos_int(rest),
+        };
+    }
+    false
 }
 
 /// Grammar: docs/internals.md#recipe-bounded-kv-values
