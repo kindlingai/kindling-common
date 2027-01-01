@@ -212,3 +212,22 @@ fn magnet_and_engine_gate() {
     assert!(!engine_at_least("0.8.14", "<0.9.0"));
     assert!(!engine_at_least("bad", ">=0.8.0"));
 }
+
+#[test]
+fn serve_moe_validation() {
+    for ok in [
+        "ep", "tp", "ep+1", "ep+16", "tp2", "tp12", "tp2+24", "tp4+64",
+    ] {
+        let raw = format!("[weights]\nhf = \"{BASE_HF}\"\n[serve]\nmoe = \"{ok}\"\n");
+        validate_recipe(&raw).unwrap_or_else(|e| panic!("moe={ok} should pass: {e}"));
+    }
+
+    for bad in [
+        "", "dp", "ep+0", "ep+", "tp0", "tp0+24", "tp2+0", "tp2+", "tp+24", "tp2+04", "tp2+24+1",
+        "tp;x",
+    ] {
+        let raw = format!("[weights]\nhf = \"{BASE_HF}\"\n[serve]\nmoe = \"{bad}\"\n");
+        let err = validate_recipe(&raw).expect_err(&format!("moe={bad} must fail"));
+        assert!(err.message.contains("[serve].moe"), "{err}");
+    }
+}

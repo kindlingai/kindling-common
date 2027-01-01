@@ -129,7 +129,7 @@ fn validate_serve_table(
                 Some(s) if is_valid_moe(s) => {}
                 _ => {
                     return Err(RecipeError::new(format!(
-                        "`{ctx}.moe` must match `^(ep|tp|ep\\+[1-9][0-9]*|tp[1-9][0-9]*)$`"
+                        "`{ctx}.moe` must match `^(ep|tp|ep\\+[1-9][0-9]*|tp[1-9][0-9]*(\\+[1-9][0-9]*)?)$`"
                     )));
                 }
             },
